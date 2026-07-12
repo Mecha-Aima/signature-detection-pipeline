@@ -16,7 +16,7 @@ class MLOpsPipeline:
         self,
         inferences_dir: Path,
         retrain_batch_size: int = 1000,
-        mlflow_uri: str = "file:///tmp/mlruns",
+        mlflow_uri: str = "sqlite:///mlflow_runs/mlflow.db",
         experiment_name: str = "signo",
     ):
         self.inferences_dir = Path(inferences_dir)

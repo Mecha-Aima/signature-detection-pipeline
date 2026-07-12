@@ -2,6 +2,8 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 
 class Settings(BaseSettings):
     SIGNO_MODEL_PATH: Path = Path("models/best_yolov9s.onnx")
@@ -10,9 +12,10 @@ class Settings(BaseSettings):
     SIGNO_DEFAULT_DPI: int = 150
     SIGNO_MODAL_CPU_CORES: int = 2
     DATA_DIR: Path = Path("data")
-    MLFLOW_TRACKING_URI: str = "file:///tmp/mlruns"
+    MLFLOW_TRACKING_URI: str = f"sqlite:///{PROJECT_ROOT}/mlflow_runs/mlflow.db"
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
     )
+
