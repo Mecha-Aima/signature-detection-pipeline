@@ -1,0 +1,48 @@
+services:
+  app:
+    build:
+      context: .
+      target: runtime
+    image: signo:local
+    ports:
+      - "8000:8000"
+    volumes:
+      # Bind mount for development hot-reloading
+      - ./app:/app/app
+      - ./scripts:/app/scripts
+      - ./data:/app/data
+      - ./mlflow_runs:/app/mlflow_runs
+      - ./models:/app/models
+    environment:
+      - SIGNO_MODEL_PATH=/app/models/best_yolov9s.onnx
+      - SIGNO_MAX_UPLOAD_MB=50
+      - SIGNO_DEFAULT_CONFIDENCE_THRESHOLD=0.5
+      - SIGNO_DEFAULT_DPI=150
+      - SIGNO_MODAL_CPU_CORES=2
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+    depends_on:
+      - mlflow
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.11.0
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./mlflow_runs:/app/mlflow_runs
+    command: mlflow server --backend-store-uri sqlite:////app/mlflow_runs/mlflow.db --default-artifact-root /app/mlflow_runs/mlartifacts --host 0.0.0.0 --port 5000
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
