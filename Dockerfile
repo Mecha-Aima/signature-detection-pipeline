@@ -28,17 +28,15 @@ RUN apt-get update \
 
 # Create a non-root user and setup directories
 RUN useradd -m -r -u 1001 appuser \
-    && mkdir -p /app/data/inferences /app/models /app/experiments /app/mlflow_runs \
+    && mkdir -p /app/data /app/models \
     && chown -R appuser:appuser /app
 
 # Copy python dependencies from builder to appuser home
 COPY --from=builder --chown=appuser:appuser /root/.local /home/appuser/.local
 
-# Copy application files and models with correct permissions
-COPY --chown=appuser:appuser models/ /app/models/
+# Copy application files and scripts with correct permissions
 COPY --chown=appuser:appuser app/ /app/app/
 COPY --chown=appuser:appuser scripts/ /app/scripts/
-COPY --chown=appuser:appuser mlflow_runs/ /app/mlflow_runs/
 
 USER appuser
 

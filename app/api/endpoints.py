@@ -6,7 +6,6 @@ from PIL import Image
 from app.api.deps import get_mlops_pipeline, get_predictor
 from app.core.pipeline import MLOpsPipeline
 from app.core.model import YOLOv9Predictor
-from app.core.pdf import process_pdf_to_images_concurrently
 
 router = APIRouter(prefix="/api/v1")
 
@@ -47,6 +46,21 @@ async def inference_image(
     }
 
 
+def _process_page_pipeline(
+    page_num: int,
+    pdf_bytes: bytes,
+    dpi: int,
+    predictor: YOLOv9Predictor,
+    pipeline: MLOpsPipeline,
+    confidence_threshold: float,
+) -> dict:
+    from app.core.pdf import rasterize_page_to_pil
+    image = rasterize_page_to_pil(pdf_bytes, page_num, dpi)
+    detections = predictor.predict(image, confidence_threshold=confidence_threshold)
+    pipeline.log_inference(image, detections)
+    return {"page_num": page_num + 1, "boxes": detections}
+
+
 @router.post("/inference/pdf")
 async def inference_pdf(
     file: UploadFile = File(...),
@@ -60,15 +74,42 @@ async def inference_pdf(
 
     try:
         pdf_bytes = await file.read()
-        images = process_pdf_to_images_concurrently(pdf_bytes, dpi=dpi)
+        import fitz
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
+            page_count = document.page_count
     except Exception as exc:
-        raise HTTPException(status_code=400, detail="Unable to read/rasterize uploaded PDF") from exc
+        raise HTTPException(status_code=400, detail="Unable to read uploaded PDF") from exc
 
+    if page_count == 0:
+        return {
+            "filename": file.filename,
+            "pages": [],
+        }
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    max_workers = min(4, page_count)
     pages = []
-    for page_num_zero_indexed, image in enumerate(images):
-        detections = predictor.predict(image, confidence_threshold=confidence_threshold)
-        pipeline.log_inference(image, detections)
-        pages.append({"page_num": page_num_zero_indexed + 1, "boxes": detections})
+
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(
+                    _process_page_pipeline,
+                    page_num,
+                    pdf_bytes,
+                    dpi,
+                    predictor,
+                    pipeline,
+                    confidence_threshold,
+                )
+                for page_num in range(page_count)
+            ]
+            for future in as_completed(futures):
+                pages.append(future.result())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed during concurrent PDF processing: {exc}") from exc
+
+    pages.sort(key=lambda item: item["page_num"])
 
     return {
         "filename": file.filename,

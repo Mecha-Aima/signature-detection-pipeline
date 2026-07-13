@@ -201,3 +201,4 @@ mlflow.db
 mlflow_runs/
 mlruns/
 
+.DS_Store
