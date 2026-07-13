@@ -133,18 +133,53 @@ Wait 1–2 minutes for all services to report healthy:
 docker compose -f docker-compose-airflow.yaml ps
 ```
 
-### 4.4 Install the ML dependencies inside the Airflow containers
+### 4.4 Bake the ML dependencies into a custom Airflow image
 
-The official Airflow image is minimal and doesn't include the project's ML
-libraries. Install them into the running containers:
+The official Airflow image is minimal and doesn't include this project's ML
+libraries. **Do not** try to `pip install` them into the running container at
+runtime (`docker exec ... pip install`) — this hits Docker's user-permission
+model (the `airflow` user can't write to root-owned paths, and `--user`
+installs land somewhere Python doesn't look) and doesn't survive a restart
+anyway. Bake them into the image instead.
 
-```powershell
-docker exec -u airflow airflow-setup-airflow-worker-1 pip install --user libreyolo mlflow scikit-learn onnx requests
-docker exec -u airflow airflow-setup-airflow-dag-processor-1 pip install --user libreyolo mlflow scikit-learn onnx requests
+Create `Dockerfile.airflow` in the `airflow-setup` folder:
+```dockerfile
+FROM apache/airflow:3.3.0
+COPY requirements-airflow-extra.txt /requirements-airflow-extra.txt
+RUN pip install --no-cache-dir -r /requirements-airflow-extra.txt
 ```
-**Note:** this doesn't survive `docker compose down`. For anything beyond
-short-term testing, bake these into a custom Dockerfile instead (see
-Section 8).
+
+Create `requirements-airflow-extra.txt` next to it:
+```
+pytest>=8.0.0
+libreyolo>=1.3.0
+mlflow>=2.11.0
+scikit-learn>=1.4.0
+onnx>=1.16.0
+requests>=2.31.0
+```
+
+In `docker-compose-airflow.yaml`, under `x-airflow-common`, replace:
+```yaml
+image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:3.3.0}
+```
+with:
+```yaml
+build:
+  context: .
+  dockerfile: Dockerfile.airflow
+```
+
+Then build and restart:
+```powershell
+docker compose -f docker-compose-airflow.yaml build
+docker compose -f docker-compose-airflow.yaml down
+docker compose -f docker-compose-airflow.yaml up -d
+```
+The build should visibly take a couple of minutes and show pip installing
+packages. If it finishes in a few seconds with no install output, the build
+didn't actually pick up the Dockerfile — recheck the `build:`/`dockerfile:`
+edit above.
 
 ### 4.5 Open the Airflow UI
 
@@ -176,13 +211,31 @@ verify the full pipeline works without waiting for real production data:
 
 ## 6. Run the automated test suite
 
+**Run tests through Docker, not your native Windows Python.** Airflow does
+not run reliably on native Windows (see Section 0), so a locally installed
+`apache-airflow` package will produce confusing import errors
+(`ImportError: cannot import name 'ObjectStoragePath'`) that have nothing to
+do with your actual test code. Also avoid clicking editor "Run Test" /
+CodeLens buttons in VS Code — they default to your local Python interpreter
+and hit the same problem.
+
 ```powershell
-cd signature-detection-pipeline
-pytest tests/test_retraining_dag.py -v
+docker exec -u airflow airflow-setup-airflow-worker-1 python -m pytest /opt/airflow/project/tests/test_retraining_dag.py -v
 ```
-Tests both DAG structure (parses correctly, right tasks, no cycles) and
-task logic (branching, promotion/discard decisions) without needing Docker
-or a running Airflow instance.
+
+If this says `No module named pytest`, the custom image from Section 4.4
+either hasn't been built yet or wasn't actually picked up — rerun:
+```powershell
+cd C:\Users\A\Documents\airflow-setup
+docker compose -f docker-compose-airflow.yaml build
+docker compose -f docker-compose-airflow.yaml down
+docker compose -f docker-compose-airflow.yaml up -d
+```
+then retry the pytest command.
+
+Tests cover both DAG structure (parses correctly, right tasks, no cycles)
+and task logic (branching, promotion/discard decisions). See
+`tests/TEST_SUITE_README.md` for what each test verifies.
 
 ---
 
@@ -202,13 +255,14 @@ a default — flagged here rather than silently assumed.
 
 ## 8. For anything beyond local testing
 
-- Bake ML dependencies into a custom Airflow Dockerfile instead of
-  `docker exec pip install` (which doesn't persist across restarts)
 - Cloud-host Airflow (e.g. a free-tier VM on Oracle Cloud or GCP) instead of
   running on a laptop, so the pipeline runs independent of any one machine
 - Resolve the MLflow model-registry "production" tagging — the current
   promotion gate (`validate_new_model`) uses a local JSON baseline file as
   an interim solution, not the MLflow registry
+- Pin exact versions in `requirements-airflow-extra.txt` (currently uses
+  `>=`) once the pipeline is stable, to avoid a future rebuild silently
+  pulling in a breaking dependency update
 
 ---
 
@@ -218,7 +272,9 @@ a default — flagged here rather than silently assumed.
 |---|---|
 | `docker` commands fail with "cannot connect to Docker API" | Docker Desktop isn't running — open it and wait |
 | Airflow shows "1 Dag Import Error" | Click the error link in the UI for the exact traceback — often a version mismatch (e.g. `schedule_interval` renamed to `schedule` in Airflow 3.x) |
-| `pip install` inside a container fails with "Permission denied" | Add `-u airflow --user` to the `docker exec` command |
+| `docker exec ... pip install` fails with "Permission denied" or installs but `python -m pytest` still says "No module named pytest" | Don't install at runtime at all — bake packages into a custom image (Section 4.4) |
+| `pytest` run locally shows `ImportError: cannot import name 'ObjectStoragePath' from 'airflow.sdk'` | You're running on native Windows Python, not Docker — Airflow doesn't run reliably on native Windows. Use the `docker exec ... python -m pytest` command (Section 6), and don't use VS Code's inline "Run Test" CodeLens button, which defaults to the local interpreter |
+| `docker compose build` finishes in a few seconds with no visible pip install output | The `dockerfile:`/`build:` edit in `docker-compose-airflow.yaml` wasn't saved correctly, or `Dockerfile.airflow` doesn't exist yet — verify both with `Get-Content` before rebuilding |
 | Edited DAG file but no change appears in the UI | You likely edited the project's `dags\` folder, not `airflow-setup\dags\` — copy it over (Section 4.2) |
 | `ModuleNotFoundError` when running Python one-liners on Windows | Use `python`, not `python3` |
 | Airflow fails to even install/run natively on Windows | Expected — use the Docker setup in Section 4, not a native install |

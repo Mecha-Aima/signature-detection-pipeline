@@ -1,0 +1,11 @@
+# Dockerfile.airflow
+#
+# Extends the official Apache Airflow image with the extra Python packages
+# this project's DAGs need (pytest for testing, plus the ML libraries used
+# by scripts/train.py when called as a subprocess from the DAG).
+
+FROM apache/airflow:3.3.0
+
+COPY requirements-airflow-extra.txt /requirements-airflow-extra.txt
+
+RUN pip install --no-cache-dir -r /requirements-airflow-extra.txt
