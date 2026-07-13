@@ -10,12 +10,15 @@
 # @lru_cache()
 # def get_predictor():
 #     ...
+import logging
 from functools import lru_cache
 from pathlib import Path
 
 from app.config import Settings
 from app.core.model import YOLOv9Predictor
 from app.core.pipeline import MLOpsPipeline
+
+logger = logging.getLogger("app.api.deps")
 
 
 @lru_cache()
@@ -28,8 +31,41 @@ def get_settings() -> Settings:
 def get_predictor() -> YOLOv9Predictor:
     """Return a singleton YOLOv9 predictor instance for the API."""
     settings = get_settings()
+    model_path = settings.SIGNO_MODEL_PATH
+
+    if settings.HF_REPO_ID:
+        try:
+            print(
+                f"INFO:     Attempting to download model '{settings.HF_MODEL_FILE}' from Hugging Face repo '{settings.HF_REPO_ID}'...",
+                flush=True,
+            )
+            from huggingface_hub import hf_hub_download
+            
+            # Resolve directory for downloading the model
+            local_dir = model_path.parent
+            local_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Download model from Hugging Face Hub
+            downloaded_path = hf_hub_download(
+                repo_id=settings.HF_REPO_ID,
+                filename=settings.HF_MODEL_FILE,
+                local_dir=str(local_dir),
+            )
+            model_path = Path(downloaded_path)
+            print(f"INFO:     Successfully loaded model from Hugging Face: {model_path}", flush=True)
+        except Exception as e:
+            print(
+                f"WARNING:  Download from Hugging Face failed: {e}. Checking for local model fallback at {model_path}",
+                flush=True,
+            )
+            if not model_path.exists():
+                raise FileNotFoundError(
+                    f"Model path {model_path} does not exist and download from Hugging Face "
+                    f"failed (Repo: {settings.HF_REPO_ID}, File: {settings.HF_MODEL_FILE}): {e}"
+                )
+
     return YOLOv9Predictor(
-        model_path=settings.SIGNO_MODEL_PATH,
+        model_path=model_path,
         cpu_cores=settings.SIGNO_MODAL_CPU_CORES,
     )
 

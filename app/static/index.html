@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Signo — Signature Detection Pipeline</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script>
     <style>
         :root {
             color-scheme: dark;
@@ -79,8 +80,9 @@
                     <div class="badge" id="retraining-status">Status unknown</div>
                 </div>
 
-                <div class="canvas-panel" id="canvas-wrap">
-                    <canvas id="preview-canvas"></canvas>
+                <div class="canvas-panel" id="canvas-wrap" style="flex-direction: column; justify-content: flex-start; align-items: stretch; max-height: 600px; overflow-y: auto; padding: 10px; gap: 16px;">
+                    <canvas id="preview-canvas" style="width: 100%; height: auto; display: block;"></canvas>
+                    <div id="pdf-pages-container" style="display: flex; flex-direction: column; align-items: center; gap: 16px; width: 100%;"></div>
                 </div>
 
                 <div style="margin-top:12px; display:grid; grid-template-columns:1fr; gap:12px;">
@@ -110,8 +112,12 @@
         const loggedCount = document.getElementById('logged-count');
         const retrainingStatus = document.getElementById('retraining-status');
 
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
+
         let selectedFile = null;
         let imageObj = new Image();
+        let pdfDocument = null;
+        let pdfPagesData = []; // array of { pageNum, canvas, viewport, page }
 
         function updateHealth() {
             fetch('/api/v1/health')
@@ -132,6 +138,11 @@
 
         function setPreviewImage(file) {
             selectedFile = file;
+            pdfDocument = null;
+            pdfPagesData = [];
+            document.getElementById('pdf-pages-container').innerHTML = '';
+            previewCanvas.style.display = 'block';
+
             const reader = new FileReader();
             reader.onload = () => {
                 imageObj = new Image();
@@ -139,6 +150,81 @@
                 imageObj.src = reader.result;
             };
             reader.readAsDataURL(file);
+        }
+
+        async function setPreviewPdf(file) {
+            selectedFile = file;
+            pdfDocument = null;
+            pdfPagesData = [];
+            previewCanvas.style.display = 'none';
+            const container = document.getElementById('pdf-pages-container');
+            container.innerHTML = 'Rendering PDF...';
+
+            const reader = new FileReader();
+            reader.onload = async () => {
+                const typedarray = new Uint8Array(reader.result);
+                try {
+                    pdfDocument = await pdfjsLib.getDocument({ data: typedarray }).promise;
+                    container.innerHTML = '';
+
+                    const dpi = Number(dpiInput.value) || 150;
+                    const scale = dpi / 72.0;
+
+                    for (let pageNum = 1; pageNum <= pdfDocument.numPages; pageNum++) {
+                        const page = await pdfDocument.getPage(pageNum);
+                        const viewport = page.getViewport({ scale: scale });
+
+                        const pageWrapper = document.createElement('div');
+                        pageWrapper.style.position = 'relative';
+                        pageWrapper.style.boxShadow = '0 4px 12px rgba(0,0,0,0.5)';
+                        pageWrapper.style.border = '1px solid rgba(255,255,255,0.1)';
+                        pageWrapper.style.borderRadius = '8px';
+                        pageWrapper.style.overflow = 'hidden';
+                        pageWrapper.style.width = '100%';
+                        pageWrapper.style.maxWidth = '600px';
+                        pageWrapper.style.background = '#ffffff';
+
+                        const canvas = document.createElement('canvas');
+                        canvas.style.width = '100%';
+                        canvas.style.height = 'auto';
+                        canvas.style.display = 'block';
+
+                        canvas.width = viewport.width;
+                        canvas.height = viewport.height;
+
+                        pageWrapper.appendChild(canvas);
+                        container.appendChild(pageWrapper);
+
+                        const context = canvas.getContext('2d');
+                        const renderContext = {
+                            canvasContext: context,
+                            viewport: viewport
+                        };
+                        await page.render(renderContext).promise;
+
+                        pdfPagesData.push({
+                            pageNum: pageNum,
+                            canvas: canvas,
+                            viewport: viewport,
+                            page: page
+                        });
+                    }
+                } catch (err) {
+                    console.error('Error loading PDF:', err);
+                    container.innerHTML = `Error loading PDF: ${err.message}`;
+                }
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        function handleFileSelect(file) {
+            if (!file) return;
+            const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+            if (isPdf) {
+                setPreviewPdf(file);
+            } else {
+                setPreviewImage(file);
+            }
         }
 
         function drawImageOnCanvas(img) {
@@ -199,15 +285,50 @@
         dropzone.addEventListener('click', ()=>{
             const input = document.createElement('input');
             input.type='file'; input.accept='image/*,.pdf';
-            input.onchange = (e) => { const f=e.target.files[0]; if(f) setPreviewImage(f); };
+            input.onchange = (e) => { const f=e.target.files[0]; if(f) handleFileSelect(f); };
             input.click();
         });
 
         dropzone.addEventListener('dragover', (e)=>{ e.preventDefault(); dropzone.classList.add('dragging'); });
         dropzone.addEventListener('dragleave', ()=>{ dropzone.classList.remove('dragging'); });
-        dropzone.addEventListener('drop', (e)=>{ e.preventDefault(); dropzone.classList.remove('dragging'); const f=e.dataTransfer.files[0]; if(f) setPreviewImage(f); });
+        dropzone.addEventListener('drop', (e)=>{ e.preventDefault(); dropzone.classList.remove('dragging'); const f=e.dataTransfer.files[0]; if(f) handleFileSelect(f); });
 
         confidenceInput.addEventListener('input', ()=>{ confidenceValue.textContent = Number(confidenceInput.value).toFixed(2); });
+
+        async function drawPdfDetections(pagesData) {
+            if (!pdfPagesData || pdfPagesData.length === 0) return;
+
+            for (let i = 0; i < pdfPagesData.length; i++) {
+                const pageData = pdfPagesData[i];
+                const apiPage = pagesData.find(p => p.page_num === pageData.pageNum);
+                if (!apiPage) continue;
+
+                const canvas = pageData.canvas;
+                const context = canvas.getContext('2d');
+                const page = pageData.page;
+                const viewport = pageData.viewport;
+
+                context.clearRect(0, 0, canvas.width, canvas.height);
+                await page.render({ canvasContext: context, viewport: viewport }).promise;
+
+                context.lineWidth = 2;
+                apiPage.boxes.forEach(det => {
+                    const [x1, y1, x2, y2] = det.xyxy;
+                    context.strokeStyle = 'rgba(94,234,212,0.95)';
+                    context.fillStyle = 'rgba(47,84,255,0.12)';
+                    context.strokeRect(x1, y1, x2 - x1, y2 - y1);
+                    context.fillRect(x1, y1, x2 - x1, y2 - y1);
+
+                    const label = `${det.label} ${det.conf.toFixed(2)}`;
+                    context.font = '14px sans-serif';
+                    context.fillStyle = 'rgba(20,25,40,0.9)';
+                    const textW = context.measureText(label).width + 8;
+                    context.fillRect(x1, y1 - 22, textW, 20);
+                    context.fillStyle = '#b8e6ff';
+                    context.fillText(label, x1 + 4, y1 - 7);
+                });
+            }
+        }
 
         submitButton.addEventListener('click', async ()=>{
             if(!selectedFile){ jsonOutput.textContent='Please select a file'; return; }
@@ -225,6 +346,7 @@
                 jsonOutput.textContent = JSON.stringify(data, null, 2);
                 if(!isPdf && data.boxes && data.boxes.length>0){ drawDetections(data.boxes); }
                 else if(!isPdf){ drawDetections([]); }
+                else if(isPdf && data.pages){ await drawPdfDetections(data.pages); }
             }catch(err){ jsonOutput.textContent = `Error: ${err.message}`; }
         });
     </script>

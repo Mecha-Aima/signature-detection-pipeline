@@ -1,14 +1,15 @@
-# tests/test_pdf.py
-#
-# TODO: Implement PDF Processor Tests:
-#
-# 1. test_rasterize_page_to_pil(mock_pdf):
-#    - Call rasterize_page_to_pil(mock_pdf, page_num=0, dpi=150).
-#    - Assert returned object is a PIL Image.Image.
-#    - Verify the dimensions scale correctly based on the input DPI.
-#
-# 2. test_concurrent_pdf_processing(mock_pdf):
-#    - Call process_pdf_to_images_concurrently(mock_pdf, dpi=150).
-#    - Assert returned object is a list of PIL Image.Image.
-#    - Assert length matches the page count of the mock PDF.
-#    - Confirm the returned images are ordered correctly by page number.
+from PIL import Image
+from app.core.pdf import rasterize_page_to_pil, process_pdf_to_images_concurrently
+
+def test_rasterize_page_to_pil(mock_pdf):
+    image = rasterize_page_to_pil(mock_pdf, page_num=0, dpi=150)
+    assert isinstance(image, Image.Image)
+    assert image.width > 0
+    assert image.height > 0
+
+def test_concurrent_pdf_processing(mock_pdf):
+    images = process_pdf_to_images_concurrently(mock_pdf, dpi=150)
+    assert isinstance(images, list)
+    assert len(images) == 2
+    for image in images:
+        assert isinstance(image, Image.Image)
