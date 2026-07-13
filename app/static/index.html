@@ -117,7 +117,8 @@
         let selectedFile = null;
         let imageObj = new Image();
         let pdfDocument = null;
-        let pdfPagesData = []; // array of { pageNum, canvas, viewport, page }
+        let pdfPagesData = []; // array of { pageNum, canvas, overlayCanvas, viewport, page }
+        let pdfPreviewReady = Promise.resolve();
 
         function updateHealth() {
             fetch('/api/v1/health')
@@ -160,9 +161,15 @@
             const container = document.getElementById('pdf-pages-container');
             container.innerHTML = 'Rendering PDF...';
 
-            const reader = new FileReader();
-            reader.onload = async () => {
-                const typedarray = new Uint8Array(reader.result);
+            pdfPreviewReady = (async () => {
+                const reader = new FileReader();
+                const arrayBuffer = await new Promise((resolve, reject) => {
+                    reader.onload = () => resolve(reader.result);
+                    reader.onerror = () => reject(reader.error);
+                    reader.readAsArrayBuffer(file);
+                });
+
+                const typedarray = new Uint8Array(arrayBuffer);
                 try {
                     pdfDocument = await pdfjsLib.getDocument({ data: typedarray }).promise;
                     container.innerHTML = '';
@@ -188,11 +195,21 @@
                         canvas.style.width = '100%';
                         canvas.style.height = 'auto';
                         canvas.style.display = 'block';
-
                         canvas.width = viewport.width;
                         canvas.height = viewport.height;
 
+                        const overlayCanvas = document.createElement('canvas');
+                        overlayCanvas.style.position = 'absolute';
+                        overlayCanvas.style.inset = '0';
+                        overlayCanvas.style.width = '100%';
+                        overlayCanvas.style.height = '100%';
+                        overlayCanvas.style.display = 'block';
+                        overlayCanvas.style.pointerEvents = 'none';
+                        overlayCanvas.width = viewport.width;
+                        overlayCanvas.height = viewport.height;
+
                         pageWrapper.appendChild(canvas);
+                        pageWrapper.appendChild(overlayCanvas);
                         container.appendChild(pageWrapper);
 
                         const context = canvas.getContext('2d');
@@ -205,6 +222,7 @@
                         pdfPagesData.push({
                             pageNum: pageNum,
                             canvas: canvas,
+                            overlayCanvas: overlayCanvas,
                             viewport: viewport,
                             page: page
                         });
@@ -212,9 +230,11 @@
                 } catch (err) {
                     console.error('Error loading PDF:', err);
                     container.innerHTML = `Error loading PDF: ${err.message}`;
+                    throw err;
                 }
-            };
-            reader.readAsArrayBuffer(file);
+            })();
+
+            return pdfPreviewReady;
         }
 
         function handleFileSelect(file) {
@@ -298,34 +318,28 @@
         async function drawPdfDetections(pagesData) {
             if (!pdfPagesData || pdfPagesData.length === 0) return;
 
-            for (let i = 0; i < pdfPagesData.length; i++) {
-                const pageData = pdfPagesData[i];
-                const apiPage = pagesData.find(p => p.page_num === pageData.pageNum);
+            for (const pageData of pdfPagesData) {
+                const apiPage = pagesData.find((p) => p.page_num === pageData.pageNum);
                 if (!apiPage) continue;
 
-                const canvas = pageData.canvas;
-                const context = canvas.getContext('2d');
-                const page = pageData.page;
-                const viewport = pageData.viewport;
+                const overlayContext = pageData.overlayCanvas.getContext('2d');
+                overlayContext.clearRect(0, 0, pageData.overlayCanvas.width, pageData.overlayCanvas.height);
+                overlayContext.lineWidth = 2;
 
-                context.clearRect(0, 0, canvas.width, canvas.height);
-                await page.render({ canvasContext: context, viewport: viewport }).promise;
-
-                context.lineWidth = 2;
-                apiPage.boxes.forEach(det => {
+                apiPage.boxes.forEach((det) => {
                     const [x1, y1, x2, y2] = det.xyxy;
-                    context.strokeStyle = 'rgba(94,234,212,0.95)';
-                    context.fillStyle = 'rgba(47,84,255,0.12)';
-                    context.strokeRect(x1, y1, x2 - x1, y2 - y1);
-                    context.fillRect(x1, y1, x2 - x1, y2 - y1);
+                    overlayContext.strokeStyle = 'rgba(94,234,212,0.95)';
+                    overlayContext.fillStyle = 'rgba(47,84,255,0.12)';
+                    overlayContext.strokeRect(x1, y1, x2 - x1, y2 - y1);
+                    overlayContext.fillRect(x1, y1, x2 - x1, y2 - y1);
 
                     const label = `${det.label} ${det.conf.toFixed(2)}`;
-                    context.font = '14px sans-serif';
-                    context.fillStyle = 'rgba(20,25,40,0.9)';
-                    const textW = context.measureText(label).width + 8;
-                    context.fillRect(x1, y1 - 22, textW, 20);
-                    context.fillStyle = '#b8e6ff';
-                    context.fillText(label, x1 + 4, y1 - 7);
+                    overlayContext.font = '14px sans-serif';
+                    overlayContext.fillStyle = 'rgba(20,25,40,0.9)';
+                    const textW = overlayContext.measureText(label).width + 8;
+                    overlayContext.fillRect(x1, y1 - 22, textW, 20);
+                    overlayContext.fillStyle = '#b8e6ff';
+                    overlayContext.fillText(label, x1 + 4, y1 - 7);
                 });
             }
         }
@@ -340,6 +354,13 @@
 
             jsonOutput.textContent='Analyzing...';
             try{
+                if (isPdf) {
+                    await pdfPreviewReady;
+                    if (!pdfPagesData.length) {
+                        throw new Error('PDF preview is not ready yet');
+                    }
+                }
+
                 const res = await fetch(endpoint, { method:'POST', body: form });
                 if(!res.ok){ const err = await res.json().catch(()=>({detail:'request failed'})); throw new Error(err.detail||'inference failed'); }
                 const data = await res.json();
