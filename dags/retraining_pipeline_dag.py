@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import json
 import shutil
 import subprocess
@@ -31,6 +29,13 @@ dag = DAG(
     catchup=False,
     tags=["retraining", "signature-detection"],
 )
+
+
+def _get_training_result(kwargs) -> dict:
+    """Shared by validate_new_model, promote_model, and discard_model -- all
+    three need the same XCom value from run_training, so this avoids
+    repeating the same xcom_pull call three times."""
+    return kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
 
 
 def check_inference_count(**kwargs):
@@ -75,8 +80,7 @@ def run_training(**kwargs):
 
 
 def validate_new_model(**kwargs):
-    
-    training_result = kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
+    training_result = _get_training_result(kwargs)
     new_map = training_result["best_mAP50_95"]
 
     baseline_path = WORK_DIR / "baseline_mAP.json"
@@ -96,7 +100,7 @@ def validate_new_model(**kwargs):
 
 
 def promote_model(**kwargs):
-    training_result = kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
+    training_result = _get_training_result(kwargs)
     new_pt = Path(training_result["new_pt_path"])
     new_onnx = Path(training_result["new_onnx_path"])
 
@@ -107,7 +111,7 @@ def promote_model(**kwargs):
 
 
 def discard_model(**kwargs):
-    training_result = kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
+    training_result = _get_training_result(kwargs)
     print(
         f"New model (run_id={training_result['run_id']}) did NOT beat the current baseline. "
         "Discarding -- currently deployed model remains unchanged."
@@ -116,12 +120,26 @@ def discard_model(**kwargs):
 
 def notify_api_reload(**kwargs):
     """
-    ASSUMPTION: FastAPI will expose an endpoint to reload its in-memory ONNX
-    session after a new model file is written to disk (see app/core/model.py,
-    currently a TODO stub). Mocked until that endpoint exists.
+    Calls the real reload endpoint (app/api/endpoints.py: POST /api/v1/admin/reload-model)
+    so the running FastAPI service picks up the newly promoted model file instead of
+    continuing to serve the old cached predictor.
+
+    "app" below is the service name from the project's docker-compose.yml, not a
+    hostname you need to configure separately -- Docker's internal networking
+    resolves it automatically when both services are on the same compose network.
+    Requires the `requests` package to be installed in the Airflow image.
     """
-    
-    print("[MOCKED] Would call FastAPI to reload the ONNX session with the newly promoted model.")
+    import requests
+
+    try:
+        response = requests.post("http://app:8000/api/v1/admin/reload-model", timeout=30)
+        response.raise_for_status()
+        print(f"FastAPI reloaded model: {response.json()}")
+    except Exception as exc:
+        # Don't fail the whole DAG run over this -- the new model is already
+        # promoted on disk; a failed reload just means the API needs a manual
+        # restart or retry, not that the promotion itself was unsuccessful.
+        print(f"WARNING: failed to notify FastAPI to reload model: {exc}")
 
 
 def skip_retrain(**kwargs):

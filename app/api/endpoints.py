@@ -101,3 +101,11 @@ async def inference_pdf(
         "filename": file.filename,
         "pages": pages,
     }
+
+@router.post("/admin/reload-model")
+def reload_model() -> dict:
+  
+    get_predictor.cache_clear()
+    predictor = get_predictor()  # forces a fresh YOLOv9Predictor load from the current file on disk
+    return {"status": "reloaded", "model_path": str(predictor.model_path)}
+
