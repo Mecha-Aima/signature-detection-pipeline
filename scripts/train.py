@@ -1,26 +1,3 @@
-# scripts/train.py
-#
-# TODO: Implement YOLOv9 model retraining pipeline script:
-#
-# Script Workflow:
-# 1. Parse command-line arguments (e.g. data directory path, epochs, batch size, learning rate).
-# 2. Configure MLflow:
-#    - Set experiment and start a new run: `mlflow.start_run()`.
-#    - Log hyperparameters (epochs, learning rate, confidence thresholds, image count).
-# 3. Prepare data:
-#    - Generate YOLO-compliant datasets using logged inferences (splitting into train/val).
-#    - Create data configuration YAML file for Ultralytics YOLO training.
-# 4. Trigger training:
-#    - Initialize YOLO model with baseline weights.
-#    - Start training: `model.train(data="dataset.yaml", epochs=epochs, ...)`
-# 5. Export weights:
-#    - Export the newly trained best weights to ONNX format.
-# 6. Log metrics and artifacts to MLflow:
-#    - Log final metrics (precision, recall, mAP50, mAP50-95).
-#    - Log final ONNX file as an artifact: `mlflow.log_artifact(onnx_path)`.
-# 7. Update active model:
-#    - Move/copy the new ONNX model file to the primary deployment path (`models/best_yolov9s.onnx`).
-# 8. Clean up temporary training files and cache.
 import argparse
 import json
 import os
@@ -29,10 +6,18 @@ import shutil
 import sys
 from pathlib import Path
 
-import mlflow
+from mlflow_rest import MlflowRestClient
 import yaml
 from sklearn.model_selection import train_test_split
-from libreyolo import LibreYOLO
+
+try:
+    from libreyolo import LibreYOLO
+except ImportError:
+    print(
+        "ERROR: libreyolo is not installed. Run: pip install libreyolo scikit-learn requests",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 SEED = 42
@@ -57,7 +42,8 @@ def parse_args():
     p.add_argument("--work-dir", type=Path, default=Path("runs/retrain"))
     p.add_argument("--deploy-onnx-path", type=Path, default=Path("models/best_yolov9s.onnx"))
     p.add_argument("--deploy-pt-path", type=Path, default=Path("models/best_yolov9s.pt"))
-    p.add_argument("--mlflow-uri", type=str, default=os.environ.get("MLFLOW_TRACKING_URI", "http://mlflow:5000"))
+    p.add_argument("--mlflow-uri", type=str, default=os.environ.get("MLFLOW_TRACKING_URI"),
+                    help="DagsHub MLflow URI, e.g. https://dagshub.com/<username>/<repo>.mlflow")
     p.add_argument("--experiment-name", type=str, default="signature-detection-yolov9s-retrain")
     p.add_argument("--deploy", type=str, default="false", choices=["true", "false"],
                     help="If true, this script swaps the new model into the deployment path itself. "
@@ -66,8 +52,41 @@ def parse_args():
     return p.parse_args()
 
 
+def _validate_and_clean_label(label_path: Path, num_classes: int = 1) -> bool:
+
+    if not label_path.exists():
+        return True  # missing file = negative example, valid
+
+    raw_lines = label_path.read_text().strip().splitlines()
+    if not raw_lines:
+        return True  # empty file = negative example, valid
+
+    valid_lines = []
+    for line in raw_lines:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        try:
+            cls, xc, yc, bw, bh = int(parts[0]), *map(float, parts[1:5])
+        except ValueError:
+            continue
+        if not (0 <= cls < num_classes):
+            continue
+        if bw <= 0 or bh <= 0:
+            continue
+        if not (0.0 <= xc <= 1.0 and 0.0 <= yc <= 1.0):
+            continue
+        valid_lines.append(line)
+
+    if not valid_lines and raw_lines:
+        return False  # every line was garbage -- exclude this image entirely
+
+    label_path.write_text("\n".join(valid_lines))
+    return True
+
+
 def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
-    """Split logged inferences into train/val for this retrain cycle and write data.yaml."""
+   
     images_dir = data_dir / "images"
     labels_dir = data_dir / "labels"
 
@@ -78,7 +97,26 @@ def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
             "already populated this directory."
         )
 
-    image_paths = sorted(images_dir.glob("*.jpg")) + sorted(images_dir.glob("*.png"))
+    all_image_paths = sorted(images_dir.glob("*.jpg")) + sorted(images_dir.glob("*.png"))
+
+    image_paths = []
+    skipped = []
+    for p in all_image_paths:
+        if _validate_and_clean_label(labels_dir / f"{p.stem}.txt"):
+            image_paths.append(p)
+        else:
+            skipped.append(p.name)
+
+    if skipped:
+        print(f"WARNING: skipped {len(skipped)} image(s) with malformed labels: {skipped}")
+
+    if not image_paths:
+        raise RuntimeError(
+            f"All {len(all_image_paths)} image(s) in {images_dir} had malformed labels -- "
+            "nothing valid to train on. Check the label files for corrupted class indices "
+            "or degenerate (zero-size) boxes."
+        )
+
     stems = [p.stem for p in image_paths]
 
     is_positive = [(labels_dir / f"{s}.txt").exists() and (labels_dir / f"{s}.txt").stat().st_size > 0
@@ -87,6 +125,7 @@ def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
     train_stems, val_stems = train_test_split(
         stems, test_size=0.2, stratify=is_positive if sum(is_positive) > 1 else None, random_state=SEED,
     )
+
 
     dataset_dir = work_dir / "dataset"
     for split_name, split_stems in [("train", train_stems), ("val", val_stems)]:
@@ -101,7 +140,7 @@ def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
             if src_lbl.exists():
                 shutil.copy2(src_lbl, lbl_out / f"{stem}.txt")
             else:
-                (lbl_out / f"{stem}.txt").touch()  
+                (lbl_out / f"{stem}.txt").touch()  # empty label = negative example
 
     data_yaml_path = dataset_dir / "data.yaml"
     with open(data_yaml_path, "w") as f:
@@ -142,49 +181,61 @@ def main():
         "run_type": "continued_finetune",
     }
 
-    mlflow.set_tracking_uri(args.mlflow_uri)
-    mlflow.set_experiment(args.experiment_name)
-
-    with mlflow.start_run(run_name="yolov9s-retrain") as run:
-        mlflow.log_params(params)
-
-        model = LibreYOLO(str(args.weights))  # <-- continues from the finetuned checkpoint, not vanilla
-        results = model.train(
-            data=str(data_yaml_path),
-            imgsz=args.imgsz,
-            epochs=args.epochs,
-            batch=args.batch,
-            lr0=args.lr0,
-            optimizer=args.optimizer,
-            seed=SEED,
-            workers=4,
-            project=str(args.work_dir / "runs"),
-            name="yolov9s_retrain",
+    if not args.mlflow_uri:
+        raise RuntimeError(
+            "MLFLOW_TRACKING_URI not found. Set it to your DagsHub MLflow URI "
+            "(https://dagshub.com/<username>/<repo>.mlflow) in .env -- see SETUP_README.md."
+        )
+    mlflow_username = os.environ.get("DAGSHUB_USERNAME")
+    mlflow_token = os.environ.get("DAGSHUB_TOKEN")
+    if not mlflow_username or not mlflow_token:
+        raise RuntimeError(
+            "DAGSHUB_USERNAME / DAGSHUB_TOKEN not found in environment. "
+            "Generate a token at dagshub.com > Settings > Tokens and add both to .env."
         )
 
-        mlflow.log_metrics({
-            "final_loss": results["final_loss"],
-            "best_mAP50": results["best_mAP50"],
-            "best_mAP50_95": results["best_mAP50_95"],
-            "best_epoch": results["best_epoch"],
-        })
+    mlflow_client = MlflowRestClient(args.mlflow_uri, username=mlflow_username, token=mlflow_token)
+    experiment_id = mlflow_client.get_or_create_experiment(args.experiment_name)
+    run_id = mlflow_client.start_run(experiment_id, run_name="yolov9s-retrain")
+    mlflow_client.log_params(run_id, params)
 
-        best_ckpt = Path(results["best_checkpoint"])
-        mlflow.log_artifact(str(best_ckpt), artifact_path="weights")
+    model = LibreYOLO(str(args.weights))  # <-- continues from the finetuned checkpoint, not vanilla
+    results = model.train(
+        data=str(data_yaml_path),
+        imgsz=args.imgsz,
+        epochs=args.epochs,
+        batch=args.batch,
+        lr0=args.lr0,
+        optimizer=args.optimizer,
+        seed=SEED,
+        workers=4,
+        project=str(args.work_dir / "runs"),
+        name="yolov9s_retrain",
+    )
 
-        onnx_path = Path(model.export(format="onnx"))
-        mlflow.log_artifact(str(onnx_path), artifact_path="weights")
+    mlflow_client.log_metrics(run_id, {
+        "final_loss": results["final_loss"],
+        "best_mAP50": results["best_mAP50"],
+        "best_mAP50_95": results["best_mAP50_95"],
+        "best_epoch": results["best_epoch"],
+    })
 
-        run_id = run.info.run_id
-        metrics_summary = {
-            "run_id": run_id,
-            "best_mAP50": results["best_mAP50"],
-            "best_mAP50_95": results["best_mAP50_95"],
-            "new_pt_path": str(best_ckpt),
-            "new_onnx_path": str(onnx_path),
-        }
+    best_ckpt = Path(results["best_checkpoint"])
+    mlflow_client.log_artifact(run_id, str(best_ckpt), artifact_path="weights")
 
-   
+    onnx_path = Path(model.export(format="onnx"))
+    mlflow_client.log_artifact(run_id, str(onnx_path), artifact_path="weights")
+    mlflow_client.end_run(run_id, status="FINISHED")
+
+    metrics_summary = {
+        "run_id": run_id,
+        "best_mAP50": results["best_mAP50"],
+        "best_mAP50_95": results["best_mAP50_95"],
+        "new_pt_path": str(best_ckpt),
+        "new_onnx_path": str(onnx_path),
+    }
+
+
     next_cycle_pt = args.work_dir / "latest_checkpoint.pt"
     shutil.copy2(best_ckpt, next_cycle_pt)
     metrics_summary["next_cycle_checkpoint"] = str(next_cycle_pt)
@@ -198,9 +249,6 @@ def main():
     else:
         metrics_summary["deployed"] = False
         print("Training complete. Not deployed -- caller must promote explicitly.")
-
     print("RESULT_JSON:" + json.dumps(metrics_summary))
 
 
-if __name__ == "__main__":
-    main()

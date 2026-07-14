@@ -1,19 +1,73 @@
+"""
+dags/retraining_pipeline_dag.py
+
+Airflow DAG for the signature detection retraining pipeline.
+
+WHY THIS DAG EXISTS ALONGSIDE THE README'S BACKGROUND-THREAD DESIGN
+----------------------------------------------------------------------
+The README describes a REACTIVE retraining path: app/core/pipeline.py spawns
+scripts/train.py in a background thread the moment 1000 inferences are logged,
+and immediately swaps in whatever comes out. That's simple, but it means a
+single bad retrain (e.g. a batch of mislabeled inferences) goes straight to
+production with no check.
+
+This DAG adds an ORCHESTRATED path on a schedule, with one deliberate
+difference from the README's description: a VALIDATION GATE. The new model
+is only promoted to production if it actually beats the currently deployed
+model's metrics. This is a standard MLOps safety practice, and a design
+choice worth flagging explicitly to your mentor -- it's not just a
+translation of pipeline.py's TODO comments into Airflow, it changes the
+promotion contract on purpose.
+
+You can run the reactive background-thread path and this DAG side by side:
+whichever a project prefers can be the primary path, with the other as a
+fallback or disabled entirely.
+
+TASK FLOW
+---------
+check_inference_count
+        |
+decide_retrain (branch)
+    /            \\
+prepare_dataset   skip_retrain
+    |
+run_training
+    |
+validate_new_model (branch)
+    /                \\
+promote_model      discard_model
+    |                   |
+notify_api_reload       |
+    \\_________  _______/
+              done
+"""
+
+from __future__ import annotations
+
 import json
 import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
+import requests
 from airflow import DAG
 from airflow.operators.python import BranchPythonOperator, PythonOperator
 from airflow.operators.empty import EmptyOperator
 
-DATA_DIR = Path("data/inferences")
-CURRENT_WEIGHTS = Path("models/best_yolov9s.pt")
-CURRENT_ONNX = Path("models/best_yolov9s.onnx")
-RETRAIN_THRESHOLD = 1000
-TRAIN_SCRIPT = Path("scripts/train.py")
-WORK_DIR = Path("runs/retrain")
+
+PROJECT_ROOT = Path("/opt/airflow/project")
+DATA_DIR = PROJECT_ROOT / "data" / "inferences"
+CURRENT_WEIGHTS = PROJECT_ROOT / "models" / "best_yolov9s.pt"
+CURRENT_ONNX = PROJECT_ROOT / "models" / "best_yolov9s.onnx"
+RETRAIN_THRESHOLD = 1
+TRAIN_SCRIPT = PROJECT_ROOT / "scripts" / "train.py"
+WORK_DIR = PROJECT_ROOT / "runs" / "retrain"
+# "app" is the FastAPI service's hostname on the shared Docker network -- both
+# docker-compose.yml (the app) and docker-compose-airflow.yaml (this DAG) live
+# in the same project root with no project-name override, so Compose puts them
+# on the same default network and this hostname resolves.
+API_RELOAD_URL = "http://app:8000/api/v1/admin/reload-model"
 
 default_args = {
     "owner": "signature-detection-team",
@@ -31,13 +85,6 @@ dag = DAG(
 )
 
 
-def _get_training_result(kwargs) -> dict:
-    """Shared by validate_new_model, promote_model, and discard_model -- all
-    three need the same XCom value from run_training, so this avoids
-    repeating the same xcom_pull call three times."""
-    return kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
-
-
 def check_inference_count(**kwargs):
     images_dir = DATA_DIR / "images"
     count = len(list(images_dir.glob("*"))) if images_dir.exists() else 0
@@ -47,27 +94,25 @@ def check_inference_count(**kwargs):
 
 def decide_retrain(**kwargs):
     count = kwargs["ti"].xcom_pull(key="inference_count", task_ids="check_inference_count")
-    return "run_training" if count >= RETRAIN_THRESHOLD else "skip_retrain"
+    return "skip_retrain" if count < RETRAIN_THRESHOLD else "run_training"
 
 
 def run_training(**kwargs):
-    """
-    Calls scripts/train.py with --deploy false -- this DAG owns the promotion
-    decision (see validate_new_model), not the training script itself.
-    """
+    
     cmd = [
-        "python", str(TRAIN_SCRIPT),
+        "modal", "run", str(PROJECT_ROOT / "scripts" / "modal_train.py"),
         "--data-dir", str(DATA_DIR),
         "--weights", str(CURRENT_WEIGHTS),
-        "--work-dir", str(WORK_DIR),
-        "--deploy", "false",
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(PROJECT_ROOT))
     print(result.stdout)
     if result.returncode != 0:
         print(result.stderr)
         raise RuntimeError(f"Training script failed with exit code {result.returncode}")
 
+    # scripts/modal_train.py prints a RESULT_JSON: line as its last line of output --
+    # this is the contract between the script and any caller (this DAG, or
+    # a human running it manually).
     result_line = next(
         (line for line in result.stdout.splitlines() if line.startswith("RESULT_JSON:")), None
     )
@@ -80,7 +125,19 @@ def run_training(**kwargs):
 
 
 def validate_new_model(**kwargs):
-    training_result = _get_training_result(kwargs)
+    """
+    Promotion gate: only deploy the new model if its mAP50-95 beats the
+    currently deployed model's last logged mAP50-95.
+
+    NOTE: this compares against the value stored during the ORIGINAL finetune
+    (see the notebook's test_mAP50_95 metric, logged to MLflow). In a fuller
+    implementation, this should query MLflow directly for the currently
+    "production"-tagged model's metrics rather than assuming a fixed baseline.
+    That MLflow model-registry query is flagged here as a follow-up rather
+    than guessed at, since getting the registry stage/alias logic wrong
+    would silently make this gate meaningless.
+    """
+    training_result = kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
     new_map = training_result["best_mAP50_95"]
 
     baseline_path = WORK_DIR / "baseline_mAP.json"
@@ -100,7 +157,7 @@ def validate_new_model(**kwargs):
 
 
 def promote_model(**kwargs):
-    training_result = _get_training_result(kwargs)
+    training_result = kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
     new_pt = Path(training_result["new_pt_path"])
     new_onnx = Path(training_result["new_onnx_path"])
 
@@ -111,7 +168,7 @@ def promote_model(**kwargs):
 
 
 def discard_model(**kwargs):
-    training_result = _get_training_result(kwargs)
+    training_result = kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
     print(
         f"New model (run_id={training_result['run_id']}) did NOT beat the current baseline. "
         "Discarding -- currently deployed model remains unchanged."
@@ -120,26 +177,13 @@ def discard_model(**kwargs):
 
 def notify_api_reload(**kwargs):
     """
-    Calls the real reload endpoint (app/api/endpoints.py: POST /api/v1/admin/reload-model)
-    so the running FastAPI service picks up the newly promoted model file instead of
-    continuing to serve the old cached predictor.
-
-    "app" below is the service name from the project's docker-compose.yml, not a
-    hostname you need to configure separately -- Docker's internal networking
-    resolves it automatically when both services are on the same compose network.
-    Requires the `requests` package to be installed in the Airflow image.
+    Calls the FastAPI app's admin endpoint (app/api/endpoints.py::reload_model)
+    to clear its cached YOLOv9Predictor and reload the ONNX session from the
+    weights promote_model just wrote to disk.
     """
-    import requests
-
-    try:
-        response = requests.post("http://app:8000/api/v1/admin/reload-model", timeout=30)
-        response.raise_for_status()
-        print(f"FastAPI reloaded model: {response.json()}")
-    except Exception as exc:
-        # Don't fail the whole DAG run over this -- the new model is already
-        # promoted on disk; a failed reload just means the API needs a manual
-        # restart or retry, not that the promotion itself was unsuccessful.
-        print(f"WARNING: failed to notify FastAPI to reload model: {exc}")
+    response = requests.post(API_RELOAD_URL, timeout=30)
+    response.raise_for_status()
+    print(f"Reloaded model via {API_RELOAD_URL}: {response.json()}")
 
 
 def skip_retrain(**kwargs):
