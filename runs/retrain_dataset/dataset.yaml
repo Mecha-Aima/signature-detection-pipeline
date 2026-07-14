@@ -1,0 +1,5 @@
+names:
+  0: signature
+path: C:\Users\Dell\signature-detection-pipeline\runs\retrain_dataset
+train: images/train
+val: images/val

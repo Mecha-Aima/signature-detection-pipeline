@@ -3,48 +3,48 @@ services:
     build:
       context: .
       target: runtime
+
     image: signo:local
+
     ports:
       - "8000:8000"
+
     volumes:
-      # Bind mount for development hot-reloading
       - ./app:/app/app
       - ./scripts:/app/scripts
       - ./data:/app/data
       - ./models:/app/models
+
     environment:
-      - SIGNO_MODEL_PATH=/app/models/best_yolov9s.onnx
-      - HF_REPO_ID=${HF_REPO_ID:-aimen-ameer/signature-detection-model}
-      - HF_MODEL_FILE=${HF_MODEL_FILE:-best_yolov9s.onnx}
-      - HF_TOKEN=${HF_TOKEN:-}
-      - SIGNO_MAX_UPLOAD_MB=50
-      - SIGNO_DEFAULT_CONFIDENCE_THRESHOLD=0.5
-      - SIGNO_DEFAULT_DPI=150
-      - SIGNO_MODAL_CPU_CORES=2
-      # - MLFLOW_TRACKING_URI=http://mlflow:5000
+      SIGNO_MODEL_PATH: /app/models/best_yolov9s.onnx
+
+      HF_REPO_ID: ${HF_REPO_ID:-aimen-ameer/signature-detection-model}
+      HF_MODEL_FILE: ${HF_MODEL_FILE:-best_yolov9s.onnx}
+      HF_TOKEN: ${HF_TOKEN:-}
+
+      SIGNO_MAX_UPLOAD_MB: 50
+      SIGNO_DEFAULT_CONFIDENCE_THRESHOLD: 0.5
+      SIGNO_DEFAULT_DPI: 150
+      SIGNO_MODAL_CPU_CORES: 2
+
+      DAGSHUB_USERNAME: ${DAGSHUB_USERNAME}
+      DAGSHUB_REPO: ${DAGSHUB_REPO}
+      DAGSHUB_TOKEN: ${DAGSHUB_TOKEN}
+      MLFLOW_EXPERIMENT: ${MLFLOW_EXPERIMENT}
+
     security_opt:
       - no-new-privileges:true
+
     cap_drop:
       - ALL
+
     tmpfs:
       - /tmp
+
     deploy:
       resources:
         limits:
           cpus: "2.0"
           memory: 1536M
-    # depends_on:
-    #   - mlflow
 
-  # mlflow:
-  #   image: ghcr.io/mlflow/mlflow:v2.11.0
-  #   ports:
-  #     - "5000:5000"
-  #   volumes:
-  #     - ./mlflow_runs:/app/mlflow_runs
-  #   command: mlflow server --backend-store-uri sqlite:////app/mlflow_runs/mlflow.db --default-artifact-root /app/mlflow_runs/mlartifacts --host 0.0.0.0 --port 5000
-  #   deploy:
-  #     resources:
-  #       limits:
-  #         cpus: "1.0"
-  #         memory: 512M
+    restart: unless-stopped
