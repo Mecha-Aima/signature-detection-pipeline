@@ -1,268 +1,260 @@
-# Signature Detection Pipeline — Full Setup Guide
+# Signature Detection Retraining Pipeline — Setup & Verification Guide
 
-This covers everything needed to get the model, FastAPI service, and Airflow
-retraining pipeline running from a clean machine. Written so it can be
-followed start to finish without prior context.
+This covers running the Airflow retraining pipeline end-to-end and confirming
+it actually does something, from a clean checkout. Written to match what's
+**currently in this repo** (not an idealized version of it) — where the repo
+diverges from what you might expect, that's called out explicitly.
 
-**Stack:** YOLOv9s (via LibreYOLO, MIT license) → FastAPI serving → MLflow
-tracking → Apache Airflow retraining orchestration, all containerized with
-Docker.
+**How this fits together:** Airflow does not serve predictions and the
+FastAPI app does not train models. They are two independent Docker Compose
+stacks that share a host folder (`./models`) and one HTTP call. Airflow's
+job is purely: watch for new labeled inferences → retrain on Modal's cloud
+GPUs → validate the new model → if it's better, overwrite the `.onnx`/`.pt`
+files the API loads from disk and tell the API to reload them. See
+[dags/retraining_pipeline_dag.py](retraining_pipeline_dag.py) for the full
+task-by-task logic.
 
 ---
 
 ## 0. Prerequisites
 
-- **Docker Desktop** installed and running (Airflow does not run natively on
-  Windows — this is a hard requirement, not a preference)
-- **Python 3.11+** installed locally (for running scripts/tests outside containers)
+- **Docker Desktop**, installed and running. Airflow does not run natively
+  on Windows — this is a hard requirement, not a preference.
 - **Git**
 
-Check Docker is actually running before anything else:
+Confirm Docker is actually up before anything else:
 ```powershell
 docker ps
 ```
-Should return an empty table with headers, no error. If it errors with
-`failed to connect to the docker API`, open Docker Desktop and wait for it
-to fully start before continuing.
+An empty table with headers = fine. `failed to connect to the docker API` =
+open Docker Desktop and wait for it to finish starting.
+
+You do **not** need a separate Airflow install or a second compose file
+downloaded from anywhere. Everything Airflow needs
+([Dockerfile.airflow](../Dockerfile.airflow),
+[docker-compose-airflow.yaml](../docker-compose-airflow.yaml),
+[requirements-airflow-extra.txt](../requirements-airflow-extra.txt)) already
+lives in the project root, and the compose file mounts `./dags`, `./scripts`,
+`./data`, `./models` directly — there is no separate "Airflow project folder"
+to keep in sync, and no need to manually copy DAG files anywhere. Edit
+`dags/retraining_pipeline_dag.py` in place and the running scheduler/worker
+containers see the change immediately (subject to the dag-processor's normal
+scan interval).
 
 ---
 
-## 1. Clone the repo and install Python dependencies
+## 1. Create the `.env` file (project root)
 
-```powershell
-git clone <repo-url>
-cd signature-detection-pipeline
-pip install -r requirements.txt
+`docker-compose-airflow.yaml` reads secrets from a `.env` file **in the
+project root** (same folder as this file's parent, not inside `dags/`). It is
+gitignored, so it won't already exist on a clean checkout. Create it with:
+
+```
+AIRFLOW_UID=50000
+MODAL_TOKEN_ID=<your Modal token id>
+MODAL_TOKEN_SECRET=<your Modal token secret>
+MLFLOW_TRACKING_URI=https://dagshub.com/<user>/<repo>.mlflow
+DAGSHUB_USERNAME=<your DagsHub username>
+DAGSHUB_REPO=<your DagsHub repo name>
+DAGSHUB_TOKEN=<your DagsHub token>
+MLFLOW_EXPERIMENT=<experiment name to log runs under>
+HF_TOKEN=<only needed if you run scripts/upload_to_hf.py manually>
 ```
 
-`requirements.txt` should include (add if missing):
-```
-libreyolo>=1.3.0
-mlflow>=2.11.0
-scikit-learn>=1.4.0
-onnx>=1.16.0
-```
+Where these go and who actually reads them:
 
-**Model licensing note:** this project uses `LibreYOLO` (MIT license), not
-Ultralytics YOLO (AGPL-3.0) — this was a deliberate requirement change from
-the team, so training code should never import `ultralytics`.
+| Variable | Consumed by | Notes |
+|---|---|---|
+| `AIRFLOW_UID` | Airflow containers (file permissions) | Defaults to `50000` if unset |
+| `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` | `scripts/modal_train.py`, called by the DAG's `run_training` task | Required for the DAG's retraining to work at all |
+| `MLFLOW_TRACKING_URI`, `DAGSHUB_*`, `MLFLOW_EXPERIMENT` | Both training scripts **and** the FastAPI app | Shared *experiment logging* destination — this is not how the app gets its model, only where both sides log metrics |
+| `HF_TOKEN`, `HF_REPO_ID` | `scripts/upload_to_hf.py` / `scripts/seed_from_hf_dataset.py` only | **Not** used anywhere in `app/` despite being passed into the app container's environment in `docker-compose.yml` — dead config for serving purposes, only matters if you run those scripts by hand |
+
+Get Modal credentials from `modal token new` (requires a Modal.com account)
+and DagsHub credentials from your DagsHub repo's Settings → Access Tokens.
 
 ---
 
-## 2. Resolve which checkpoint is the "real" current model
+## 2. Start the Airflow stack
 
-The repo may have multiple MLflow runs with different checkpoints saved.
-Before training anything, confirm which `.pt` file actually corresponds to
-the currently deployed `models/best_yolov9s.onnx`:
-
-```powershell
-Get-Item models\best_yolov9s.onnx | Select-Object Length
-Get-ChildItem mlflow_runs\mlartifacts -Recurse -Filter best.onnx | Select-Object FullName, Length
-```
-
-Whichever `mlartifacts/<run_id>/.../best.onnx` has the **same byte size** as
-the deployed one is the correct run. Copy that run's `best.pt` to the stable
-path the training script expects:
-
-```powershell
-Copy-Item mlflow_runs\mlartifacts\<CORRECT_RUN_ID>\artifacts\weights\best.pt models\best_yolov9s.pt
-```
-
-**Known open item:** if that run has no saved `.pt` (only ONNX), this needs
-a human decision — either re-derive it or accept the closest available
-checkpoint. Flag this to the team rather than guessing.
-
----
-
-## 3. Run the FastAPI service (model serving)
-
-```powershell
-docker compose up --build -d
-```
-Starts the API (port 8000) and its own MLflow server (port 5000).
-
-Confirm it's healthy:
-```powershell
-curl http://localhost:8000/api/v1/health
-```
-
----
-
-## 4. Set up Apache Airflow (separate Docker setup, for retraining orchestration)
-
-Airflow needs its **own** docker-compose setup, kept in a separate folder
-from the project itself.
-
-```powershell
-mkdir C:\Users\A\Documents\airflow-setup
-cd C:\Users\A\Documents\airflow-setup
-curl -o docker-compose-airflow.yaml "https://airflow.apache.org/docs/apache-airflow/stable/docker-compose.yaml"
-New-Item -ItemType Directory -Force -Path "dags", "logs", "plugins", "config"
-"AIRFLOW_UID=50000" | Out-File -FilePath .env -Encoding ascii
-```
-
-### 4.1 Mount the actual project into the Airflow containers
-
-Airflow's DAG calls `scripts/train.py`, which needs the real project files
-(data, models, scripts) — not just the `dags/` folder. Edit
-`docker-compose-airflow.yaml`, under `x-airflow-common` → `volumes:`, add:
-
-```yaml
-    - C:/Users/A/Documents/GithubNew/signature-detection-pipeline:/opt/airflow/project
-```
-
-### 4.2 Copy the DAG file into Airflow's dags folder
-
-**Important:** there are two different `dags/` folders on disk — your
-project's (`signature-detection-pipeline\dags\`, for git) and Airflow's own
-(`airflow-setup\dags\`, the one Docker actually watches). They do not
-auto-sync. Always copy from project → airflow-setup after any DAG edit:
-
-```powershell
-Copy-Item "C:\Users\A\Documents\GithubNew\signature-detection-pipeline\dags\retraining_pipeline_dag.py" -Destination ".\dags\" -Force
-```
-
-### 4.3 Initialize and start Airflow
+From the project root:
 
 ```powershell
 docker compose -f docker-compose-airflow.yaml up airflow-init
+```
+First run only. This builds the custom image from `Dockerfile.airflow`
+(bakes in `pytest`, `modal`, `requests`, `python-dotenv` — see
+[requirements-airflow-extra.txt](../requirements-airflow-extra.txt)), runs DB
+migrations, and creates the `airflow`/`airflow` web user. It should exit 0.
+
+```powershell
 docker compose -f docker-compose-airflow.yaml up -d
 ```
-Wait 1–2 minutes for all services to report healthy:
+Starts Postgres, Redis, the API server, scheduler, dag-processor, worker, and
+triggerer (CeleryExecutor setup). Wait for everything to report healthy:
+
 ```powershell
 docker compose -f docker-compose-airflow.yaml ps
 ```
 
-### 4.4 Bake the ML dependencies into a custom Airflow image
+Open **http://localhost:8080**, log in with `airflow` / `airflow`, find
+`signature_detection_retraining` in the DAG list, and toggle it **On**.
 
-The official Airflow image is minimal and doesn't include this project's ML
-libraries. **Do not** try to `pip install` them into the running container at
-runtime (`docker exec ... pip install`) — this hits Docker's user-permission
-model (the `airflow` user can't write to root-owned paths, and `--user`
-installs land somewhere Python doesn't look) and doesn't survive a restart
-anyway. Bake them into the image instead.
+### 2.1 Also start the FastAPI app
 
-Create `Dockerfile.airflow` in the `airflow-setup` folder:
-```dockerfile
-FROM apache/airflow:3.3.0
-COPY requirements-airflow-extra.txt /requirements-airflow-extra.txt
-RUN pip install --no-cache-dir -r /requirements-airflow-extra.txt
+The DAG's last step calls the running API to reload the model
+(`http://app:8000/api/v1/admin/reload-model` — see
+[dags/retraining_pipeline_dag.py:66-70](retraining_pipeline_dag.py#L66)), and
+both stacks share the `./models` folder. Start it from the same project root
+so both stacks land on the same default Docker network:
+
+```powershell
+docker compose up --build -d
 ```
 
-Create `requirements-airflow-extra.txt` next to it:
-```
-pytest>=8.0.0
-libreyolo>=1.3.0
-mlflow>=2.11.0
-scikit-learn>=1.4.0
-onnx>=1.16.0
-requests>=2.31.0
+```powershell
+curl http://localhost:8000/api/v1/health
 ```
 
-In `docker-compose-airflow.yaml`, under `x-airflow-common`, replace:
-```yaml
-image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:3.3.0}
+If you only run the Airflow stack, the pipeline will still train, validate,
+and overwrite the model files on disk — the `notify_api_reload` task will
+just fail (and retry once, then fail the DAG run) because there's no `app`
+container to reach.
+
+---
+
+## 3. What the DAG actually does
+
+`signature_detection_retraining`, scheduled `@hourly`:
+
 ```
-with:
-```yaml
-build:
-  context: .
-  dockerfile: Dockerfile.airflow
+check_inference_count
+        |
+decide_retrain (branch)
+    /            \
+skip_retrain    run_training  (shells out to: modal run scripts/modal_train.py)
+                    |
+              validate_new_model (branch)
+                 /              \
+          promote_model      discard_model
+                 |                  |
+          notify_api_reload         |
+                 \_________  ______/
+                           done
 ```
 
-Then build and restart:
+- **check_inference_count** — counts files in `data/inferences/images/`.
+- **decide_retrain** — skips if count is below `RETRAIN_THRESHOLD`.
+- **run_training** — runs training on **Modal's cloud GPUs**, not inside the
+  Airflow container (the Airflow image deliberately has no torch/mlflow/onnx
+  packages — see the comment in
+  [docker-compose-airflow.yaml:40-42](../docker-compose-airflow.yaml#L40)).
+  Parses a `RESULT_JSON:` line from the script's stdout.
+- **validate_new_model** — promotion gate: new model is promoted only if its
+  `mAP50-95` beats a baseline. **Current limitation, by design, flagged in
+  the code itself:** the baseline is a local JSON file
+  (`runs/retrain/baseline_mAP.json`), not a query against the MLflow model
+  registry's "production" stage/alias. See the docstring in
+  [dags/retraining_pipeline_dag.py:128-140](retraining_pipeline_dag.py#L128).
+- **promote_model** — copies the new `.pt`/`.onnx` over
+  `models/best_yolov9s.pt` / `.onnx` on the shared volume.
+- **notify_api_reload** — POSTs to the FastAPI app's admin endpoint, which
+  clears its cached predictor and reloads from the same path
+  ([app/api/endpoints.py:119-124](../app/api/endpoints.py#L119)).
+- **discard_model** — logs and does nothing; the deployed model is untouched.
+
+There is a separate, simpler **reactive** path that this DAG deliberately
+does *not* replace: `app/core/pipeline.py` can spawn `scripts/train.py`
+(CPU, local) directly from a background thread the moment enough inferences
+land, with no validation gate. This DAG adds an orchestrated, gated
+alternative — see the module docstring at the top of
+[dags/retraining_pipeline_dag.py](retraining_pipeline_dag.py) for the
+reasoning. Only run one of the two paths against the same data at a time, or
+you'll get races over `data/inferences/`.
+
+---
+
+## 4. Heads up: this will fire on the very first scheduled run
+
+Two things in the current repo state combine to make the pipeline trigger
+immediately, not "eventually once enough data arrives":
+
+1. **`RETRAIN_THRESHOLD = 1`** in
+   [dags/retraining_pipeline_dag.py:63](retraining_pipeline_dag.py#L63) —
+   any single logged inference is enough to trigger training.
+2. **`data/inferences/images/` already has 300+ files checked into this
+   repo.**
+
+So the moment you unpause the DAG (or it hits its hourly schedule), it
+**will** call out to Modal and spend real GPU-minutes. If you just want to
+confirm the DAG *parses and wires up correctly* without spending Modal
+credits, don't unpause it yet — inspect the Graph view and run
+`docker exec ... python -m pytest ...` (Section 6) instead. Raise
+`RETRAIN_THRESHOLD` to whatever your team's real threshold should be before
+running this against production-like data volumes unattended.
+
+---
+
+## 5. Manually triggering a run
+
+With the DAG unpaused, click **Trigger DAG** in the UI (▶ button next to
+`signature_detection_retraining`), then watch the Graph view. Given the
+current threshold and existing sample data (Section 4), it will go straight
+to `run_training` rather than `skip_retrain`.
+
+To follow a single task's logs: click the task's node → **Logs**.
+
+---
+
+## 6. Running the automated tests
+
+Run tests **through the Airflow worker container**, not a local Python
+install — Airflow does not run reliably on native Windows, and a local
+`apache-airflow` install produces unrelated import errors.
+
+```powershell
+docker compose -f docker-compose-airflow.yaml ps
+```
+Find the worker container's name (default Compose naming is
+`<project-folder-name>-airflow-worker-1`, e.g.
+`signature-detection-pipeline-airflow-worker-1`), then:
+
+```powershell
+docker exec -u airflow <worker-container-name> python -m pytest /opt/airflow/project/tests/test_retraining_dag.py -v
+```
+
+This covers DAG structure (parses, right tasks, no cycles) and task logic
+(branching, promotion/discard decisions) — see
+[tests/test_retraining_dag.py](../tests/test_retraining_dag.py). It uses a
+`FakeTI` stand-in for Airflow's TaskInstance so it doesn't need a real
+metadata DB.
+
+If this says `No module named pytest`, the image wasn't rebuilt after a
+`Dockerfile.airflow`/`requirements-airflow-extra.txt` change:
 ```powershell
 docker compose -f docker-compose-airflow.yaml build
 docker compose -f docker-compose-airflow.yaml down
 docker compose -f docker-compose-airflow.yaml up -d
 ```
-The build should visibly take a couple of minutes and show pip installing
-packages. If it finishes in a few seconds with no install output, the build
-didn't actually pick up the Dockerfile — recheck the `build:`/`dockerfile:`
-edit above.
-
-### 4.5 Open the Airflow UI
-
-Go to **http://localhost:8080**
-Login: `airflow` / `airflow`
-
-Find `signature_detection_retraining` in the DAG list, toggle it **On**.
 
 ---
 
-## 5. Test the pipeline without waiting for real data
+## 7. Known open items / things worth double-checking
 
-By default the DAG only trains once 1000 new inferences are logged. To
-verify the full pipeline works without waiting for real production data:
-
-1. Temporarily lower the threshold in `retraining_pipeline_dag.py`:
-   ```python
-   RETRAIN_THRESHOLD = 3
-   ```
-2. Add a few sample images + label files to `data/inferences/images` and
-   `data/inferences/labels`
-3. Re-copy the edited DAG file into `airflow-setup\dags\` (Section 4.2)
-4. In the Airflow UI, click **Trigger** on the DAG
-5. Watch the Graph view — confirm it walks through
-   `check_inference_count → decide_retrain → run_training → validate_new_model → promote_model/discard_model → notify_api_reload → done`
-6. **Revert `RETRAIN_THRESHOLD` back to 1000** once confirmed working
-
----
-
-## 6. Run the automated test suite
-
-**Run tests through Docker, not your native Windows Python.** Airflow does
-not run reliably on native Windows (see Section 0), so a locally installed
-`apache-airflow` package will produce confusing import errors
-(`ImportError: cannot import name 'ObjectStoragePath'`) that have nothing to
-do with your actual test code. Also avoid clicking editor "Run Test" /
-CodeLens buttons in VS Code — they default to your local Python interpreter
-and hit the same problem.
-
-```powershell
-docker exec -u airflow airflow-setup-airflow-worker-1 python -m pytest /opt/airflow/project/tests/test_retraining_dag.py -v
-```
-
-If this says `No module named pytest`, the custom image from Section 4.4
-either hasn't been built yet or wasn't actually picked up — rerun:
-```powershell
-cd C:\Users\A\Documents\airflow-setup
-docker compose -f docker-compose-airflow.yaml build
-docker compose -f docker-compose-airflow.yaml down
-docker compose -f docker-compose-airflow.yaml up -d
-```
-then retry the pytest command.
-
-Tests cover both DAG structure (parses correctly, right tasks, no cycles)
-and task logic (branching, promotion/discard decisions). See
-`tests/TEST_SUITE_README.md` for what each test verifies.
-
----
-
-## 7. GPU training — known open item
-
-`scripts/train.py` runs on whatever hardware calls it. The Airflow
-container has **no GPU access by default**. Current options, not yet
-finalized:
-- Local GPU passthrough to Docker (if the training machine has an NVIDIA GPU)
-- Modal.com (`scripts/modal_train.py` — GPU-in-the-cloud, callable from code)
-- Kaggle API (reuse the existing proven Kaggle notebook, triggered programmatically)
-
-This is a genuine architecture decision that needs a team conversation, not
-a default — flagged here rather than silently assumed.
-
----
-
-## 8. For anything beyond local testing
-
-- Cloud-host Airflow (e.g. a free-tier VM on Oracle Cloud or GCP) instead of
-  running on a laptop, so the pipeline runs independent of any one machine
-- Resolve the MLflow model-registry "production" tagging — the current
-  promotion gate (`validate_new_model`) uses a local JSON baseline file as
-  an interim solution, not the MLflow registry
-- Pin exact versions in `requirements-airflow-extra.txt` (currently uses
-  `>=`) once the pipeline is stable, to avoid a future rebuild silently
-  pulling in a breaking dependency update
+- **Promotion gate uses a local file, not the MLflow registry** (Section 3) —
+  flagged in the DAG's own docstring as a deliberate interim choice, not an
+  oversight to silently work around.
+- **`RETRAIN_THRESHOLD = 1`** (Section 4) is either a leftover test value or
+  an intentional current setting — confirm which with the team before
+  relying on it for anything beyond manual testing.
+- **`requirements.txt` lists `ultralytics` directly** (AGPL-3.0 license).
+  If this project has a licensing requirement to avoid AGPL-licensed
+  training code in favor of an MIT-licensed alternative, that's worth
+  reconciling — don't assume one way or the other without checking with
+  whoever owns that decision.
+- **`HF_REPO_ID`/`HF_TOKEN` are wired into `docker-compose.yml`'s `app`
+  service but never read by `app/`** — harmless today, but worth removing or
+  actually using so the config isn't misleading.
 
 ---
 
@@ -271,10 +263,9 @@ a default — flagged here rather than silently assumed.
 | Symptom | Fix |
 |---|---|
 | `docker` commands fail with "cannot connect to Docker API" | Docker Desktop isn't running — open it and wait |
-| Airflow shows "1 Dag Import Error" | Click the error link in the UI for the exact traceback — often a version mismatch (e.g. `schedule_interval` renamed to `schedule` in Airflow 3.x) |
-| `docker exec ... pip install` fails with "Permission denied" or installs but `python -m pytest` still says "No module named pytest" | Don't install at runtime at all — bake packages into a custom image (Section 4.4) |
-| `pytest` run locally shows `ImportError: cannot import name 'ObjectStoragePath' from 'airflow.sdk'` | You're running on native Windows Python, not Docker — Airflow doesn't run reliably on native Windows. Use the `docker exec ... python -m pytest` command (Section 6), and don't use VS Code's inline "Run Test" CodeLens button, which defaults to the local interpreter |
-| `docker compose build` finishes in a few seconds with no visible pip install output | The `dockerfile:`/`build:` edit in `docker-compose-airflow.yaml` wasn't saved correctly, or `Dockerfile.airflow` doesn't exist yet — verify both with `Get-Content` before rebuilding |
-| Edited DAG file but no change appears in the UI | You likely edited the project's `dags\` folder, not `airflow-setup\dags\` — copy it over (Section 4.2) |
-| `ModuleNotFoundError` when running Python one-liners on Windows | Use `python`, not `python3` |
-| Airflow fails to even install/run natively on Windows | Expected — use the Docker setup in Section 4, not a native install |
+| Airflow UI shows "1 Dag Import Error" | Click the error link in the UI for the exact traceback |
+| `notify_api_reload` task fails | The `app` container isn't running, or you started it from a different folder / with a different Compose project name than the Airflow stack, so the `app` hostname doesn't resolve on the shared network — run both `docker compose up` commands from this same project root |
+| `run_training` fails immediately | Check `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` are set in `.env` and valid (`modal token new`) |
+| `docker exec ... pytest` says "No module named pytest" | Rebuild the Airflow image (Section 6) — it wasn't picked up |
+| DAG fires training the moment you unpause it | Expected given current `RETRAIN_THRESHOLD` and existing sample data — see Section 4 |
+| Edited the DAG file but the UI doesn't reflect it | Give the dag-processor a minute to rescan; there is no manual copy step needed since `./dags` is bind-mounted directly |
