@@ -7,7 +7,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
     SIGNO_MODEL_PATH: Path = Path("models/best_yolov9s.onnx")
-    HF_REPO_ID: str | None = "aimen-ameer/signature-detection-model"
+    HF_REPO_ID: str | None = "Netsol-Interns/signo-signature-detection-model"
     HF_MODEL_FILE: str = "best_yolov9s.onnx"
     SIGNO_MAX_UPLOAD_MB: int = 50
     SIGNO_DEFAULT_CONFIDENCE_THRESHOLD: float = 0.5

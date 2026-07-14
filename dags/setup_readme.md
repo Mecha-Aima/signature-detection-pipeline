@@ -247,11 +247,6 @@ docker compose -f docker-compose-airflow.yaml up -d
 - **`RETRAIN_THRESHOLD = 1`** (Section 4) is either a leftover test value or
   an intentional current setting — confirm which with the team before
   relying on it for anything beyond manual testing.
-- **`requirements.txt` lists `ultralytics` directly** (AGPL-3.0 license).
-  If this project has a licensing requirement to avoid AGPL-licensed
-  training code in favor of an MIT-licensed alternative, that's worth
-  reconciling — don't assume one way or the other without checking with
-  whoever owns that decision.
 - **`HF_REPO_ID`/`HF_TOKEN` are wired into `docker-compose.yml`'s `app`
   service but never read by `app/`** — harmless today, but worth removing or
   actually using so the config isn't misleading.

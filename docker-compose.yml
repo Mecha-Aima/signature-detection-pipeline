@@ -18,7 +18,7 @@ services:
     environment:
       SIGNO_MODEL_PATH: /app/models/best_yolov9s.onnx
 
-      HF_REPO_ID: ${HF_REPO_ID:-aimen-ameer/signature-detection-model}
+      HF_REPO_ID: ${HF_REPO_ID:-Netsol-Interns/signo-signature-detection-model}
       HF_MODEL_FILE: ${HF_MODEL_FILE:-best_yolov9s.onnx}
       HF_TOKEN: ${HF_TOKEN:-}
 
@@ -31,7 +31,6 @@ services:
       DAGSHUB_REPO: ${DAGSHUB_REPO}
       DAGSHUB_TOKEN: ${DAGSHUB_TOKEN}
       MLFLOW_EXPERIMENT: ${MLFLOW_EXPERIMENT}
-
     security_opt:
       - no-new-privileges:true
 

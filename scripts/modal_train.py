@@ -227,9 +227,35 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
     best_ckpt = Path(results["best_checkpoint"])
     onnx_path = Path(model.export(format="onnx"))
 
+    # --- Holdout evaluation ---
+    # Evaluate the newly trained model on the frozen holdout set (uploaded to the
+    # Modal Volume at /holdout/ by scripts/build_holdout.py). This produces metrics
+    # on the same fixed eval set as the baseline in runs/retrain/baseline_mAP.json,
+    # so the DAG's promotion gate compares apples to apples.
+    holdout_yaml = Path(VOLUME_PATH) / "holdout" / "data.yaml"
+    holdout_mAP50_95 = None
+    holdout_mAP50 = None
+    if holdout_yaml.exists():
+        print("Running holdout evaluation...")
+        holdout_results = model.val(data=str(holdout_yaml), split="test")
+        holdout_mAP50_95 = holdout_results.get("mAP50_95") or holdout_results.get("metrics/mAP50-95(B)")
+        holdout_mAP50 = holdout_results.get("mAP50") or holdout_results.get("metrics/mAP50(B)")
+        print(f"Holdout eval: mAP50-95={holdout_mAP50_95:.4f}  mAP50={holdout_mAP50:.4f}")
+    else:
+        print(
+            f"WARNING: Holdout data.yaml not found at {holdout_yaml}. "
+            "Run scripts/build_holdout.py to upload the holdout set. "
+            "Falling back to training-split mAP for this run."
+        )
+
     if not skip_mlflow:
         log_artifact(best_ckpt, artifact_path="weights")
         log_artifact(onnx_path, artifact_path="weights")
+        if holdout_mAP50_95 is not None:
+            log_metrics({
+                "holdout_mAP50_95": holdout_mAP50_95,
+                "holdout_mAP50": holdout_mAP50,
+            })
         end_run(status="FINISHED")
     else:
         print("SKIPPING artifact/metric upload to MLflow (--skip-mlflow set).")
@@ -246,12 +272,14 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
         "run_id": run_id,
         "best_mAP50": results["best_mAP50"],
         "best_mAP50_95": results["best_mAP50_95"],
+        "holdout_mAP50_95": holdout_mAP50_95,
+        "holdout_mAP50": holdout_mAP50,
     }
 
 
 @app.local_entrypoint()
 def main(data_dir: str = "data/inferences", weights: str = "models/best_yolov9s.pt",
-         epochs: int = 15, batch: int = 8, lr0: float = 0.01, imgsz: int = 960,
+         epochs: int = 15, batch: int = 8, lr0: float = 0.001, imgsz: int = 960,
          mlflow_uri: str = None, skip_mlflow: bool = True):
     """
     Runs locally: uploads data + checkpoint to the Volume, calls the remote
@@ -298,9 +326,17 @@ def main(data_dir: str = "data/inferences", weights: str = "models/best_yolov9s.
         raise FileNotFoundError(f"Checkpoint not found at {local_weights}")
 
     print(f"Uploading {local_data} and {local_weights} to Modal Volume...")
+    local_holdout = Path("data/holdout")
     with volume.batch_upload(force=True) as batch_up:
         batch_up.put_directory(str(local_data), "/inferences")
         batch_up.put_file(str(local_weights), "/current_weights.pt")
+        if local_holdout.exists():
+            batch_up.put_directory(str(local_holdout), "/holdout")
+        else:
+            print(
+                f"WARNING: {local_holdout} not found -- holdout eval will be skipped. "
+                "Run scripts/build_holdout.py first."
+            )
 
     print("Running training on Modal GPU (this may take a while)...")
     result = train_on_modal.remote(
@@ -323,5 +359,7 @@ def main(data_dir: str = "data/inferences", weights: str = "models/best_yolov9s.
     result["new_onnx_path"] = str(local_out_dir / "latest_checkpoint.onnx")
     result["deployed"] = False
 
-    # Same contract as train.py -- the DAG's run_training() parses this line
+    # Same contract as train.py -- the DAG's run_training() parses this line.
+    # holdout_mAP50_95 and holdout_mAP50 are included when holdout eval ran;
+    # both will be None if the holdout set wasn't present in the Volume.
     print("RESULT_JSON:" + json.dumps(result))

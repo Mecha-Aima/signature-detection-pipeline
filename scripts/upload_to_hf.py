@@ -2,7 +2,7 @@
 """
 Script to upload model weights to the Hugging Face Hub.
 Uses modern, non-deprecated APIs from the `huggingface_hub` library.
-Uses hardcoded defaults for aimen-ameer/signature-detection-model.
+Uses hardcoded defaults for Netsol-Interns/signo-signature-detection-model.
 """
 
 import os
@@ -32,7 +32,7 @@ def load_token_from_env_file():
 
 
 def main():
-    repo_id = "aimen-ameer/signature-detection-model"
+    repo_id = "Netsol-Interns/signo-signature-detection-model"
     local_file_path = "models/best_yolov9s.onnx"
     path_in_repo = "best_yolov9s.onnx"
     private = True

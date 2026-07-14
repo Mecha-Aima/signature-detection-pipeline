@@ -58,6 +58,7 @@ from airflow.operators.empty import EmptyOperator
 
 PROJECT_ROOT = Path("/opt/airflow/project")
 DATA_DIR = PROJECT_ROOT / "data" / "inferences"
+HOLDOUT_DIR = PROJECT_ROOT / "data" / "holdout"
 CURRENT_WEIGHTS = PROJECT_ROOT / "models" / "best_yolov9s.pt"
 CURRENT_ONNX = PROJECT_ROOT / "models" / "best_yolov9s.onnx"
 RETRAIN_THRESHOLD = 1
@@ -127,32 +128,60 @@ def run_training(**kwargs):
 
 def validate_new_model(**kwargs):
     """
-    Promotion gate: only deploy the new model if its mAP50-95 beats the
-    currently deployed model's last logged mAP50-95.
+    Promotion gate: only deploy the new model if its holdout mAP50-95 beats
+    the currently deployed model's holdout mAP50-95.
 
-    NOTE: this compares against the value stored during the ORIGINAL finetune
-    (see the notebook's test_mAP50_95 metric, logged to MLflow). In a fuller
-    implementation, this should query MLflow directly for the currently
-    "production"-tagged model's metrics rather than assuming a fixed baseline.
-    That MLflow model-registry query is flagged here as a follow-up rather
-    than guessed at, since getting the registry stage/alias logic wrong
-    would silently make this gate meaningless.
+    Both models are evaluated on the same frozen 500-image holdout set
+    (scripts/build_holdout.py, stored in the Modal Volume at /holdout/ and
+    locally at data/holdout/). This makes the comparison apples-to-apples:
+    neither model has seen these images during training.
+
+    The baseline metrics in runs/retrain/baseline_mAP.json are the real
+    numbers from the original baseline model evaluated on the same protocol.
+    On every successful promotion, the promoted model's holdout metrics
+    overwrite the baseline file, so the gate always compares against the
+    currently deployed model -- not a stale one-time snapshot.
+
+    Fallback: if holdout_mAP50_95 is absent from training_result (e.g. the
+    holdout set hasn't been uploaded to the Volume yet), this falls back to
+    best_mAP50_95 with a loud warning. Run scripts/build_holdout.py to fix.
     """
     training_result = kwargs["ti"].xcom_pull(key="training_result", task_ids="run_training")
-    new_map = training_result["best_mAP50_95"]
+
+    # Prefer holdout metric; fall back to training-split mAP if holdout wasn't available.
+    new_map = training_result.get("holdout_mAP50_95")
+    if new_map is None:
+        print(
+            "WARNING: holdout_mAP50_95 not found in training_result -- holdout set may not "
+            "be uploaded to the Modal Volume. Falling back to best_mAP50_95 (training-split val). "
+            "Run scripts/build_holdout.py to fix this."
+        )
+        new_map = training_result["best_mAP50_95"]
+        using_holdout = False
+    else:
+        using_holdout = True
 
     baseline_path = WORK_DIR / "baseline_mAP.json"
     if baseline_path.exists():
-        baseline_map = json.loads(baseline_path.read_text())["best_mAP50_95"]
+        baseline_data = json.loads(baseline_path.read_text())
+        # Support both old schema (best_mAP50_95) and new schema (mAP50_95).
+        baseline_map = baseline_data.get("mAP50_95") or baseline_data.get("best_mAP50_95", 0.0)
     else:
         # First run with no recorded baseline -- promote and record this as the new baseline.
         baseline_map = 0.0
 
-    print(f"New model mAP50-95: {new_map:.4f} | Current baseline: {baseline_map:.4f}")
+    eval_label = "holdout" if using_holdout else "training-split val (fallback)"
+    print(f"New model mAP50-95 ({eval_label}): {new_map:.4f} | Current baseline: {baseline_map:.4f}")
 
     if new_map > baseline_map:
         WORK_DIR.mkdir(parents=True, exist_ok=True)
-        baseline_path.write_text(json.dumps({"best_mAP50_95": new_map}))
+        # Write new baseline with full holdout metrics so future comparisons use
+        # the promoted model's actual holdout performance.
+        new_baseline = {
+            "mAP50_95": new_map,
+            "mAP50": training_result.get("holdout_mAP50") or training_result.get("best_mAP50"),
+        }
+        baseline_path.write_text(json.dumps(new_baseline, indent=2))
         return "promote_model"
     return "discard_model"
 
