@@ -1,0 +1,11 @@
+{
+  "current_epoch": null,
+  "elapsed_seconds": 4.330962657928467,
+  "error": {
+    "message": "",
+    "type": "MemoryError"
+  },
+  "progress": 0.0,
+  "state": "failed",
+  "updated_at": "2026-07-14T05:48:50+00:00"
+}

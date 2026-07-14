@@ -186,4 +186,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-.env
+
+# model 
+*.onnx
+*.pt
+*.pth
+
+# data files
+data/
+mlflow.db
+*.db.*
+
+# MLflow local runs
+mlflow_runs/
+mlruns/
+
+.DS_Store

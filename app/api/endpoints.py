@@ -1,7 +1,5 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
 
-import fitz
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from PIL import Image
 
@@ -13,7 +11,6 @@ router = APIRouter(prefix="/api/v1")
 
 SIGNATURE_LABEL = "assinatura"
 SIGNATURE_CLASS_INDEX = 0
-MAX_PDF_WORKERS = 4
 
 
 @router.get("/health")
@@ -49,13 +46,19 @@ async def inference_image(
     }
 
 
-def _render_pdf_page(page_number: int, pdf_bytes: bytes, dpi: int) -> tuple[int, Image.Image]:
-    with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
-        page = document.load_page(page_number)
-        matrix = fitz.Matrix(dpi / 72.0, dpi / 72.0)
-        pix = page.get_pixmap(matrix=matrix, colorspace=fitz.csRGB, alpha=False)
-        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        return page_number + 1, image
+def _process_page_pipeline(
+    page_num: int,
+    pdf_bytes: bytes,
+    dpi: int,
+    predictor: YOLOv9Predictor,
+    pipeline: MLOpsPipeline,
+    confidence_threshold: float,
+) -> dict:
+    from app.core.pdf import rasterize_page_to_pil
+    image = rasterize_page_to_pil(pdf_bytes, page_num, dpi)
+    detections = predictor.predict(image, confidence_threshold=confidence_threshold)
+    pipeline.log_inference(image, detections)
+    return {"page_num": page_num + 1, "boxes": detections}
 
 
 @router.post("/inference/pdf")
@@ -71,29 +74,40 @@ async def inference_pdf(
 
     try:
         pdf_bytes = await file.read()
+        import fitz
         with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
             page_count = document.page_count
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Unable to read uploaded PDF") from exc
 
-    pages = []
-    worker_count = min(MAX_PDF_WORKERS, max(1, page_count))
-
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = {
-            executor.submit(_render_pdf_page, page_number, pdf_bytes, dpi): page_number
-            for page_number in range(page_count)
+    if page_count == 0:
+        return {
+            "filename": file.filename,
+            "pages": [],
         }
 
-        for future in as_completed(futures):
-            try:
-                page_num, image = future.result()
-            except Exception as exc:
-                raise HTTPException(status_code=500, detail="Failed to rasterize PDF page") from exc
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    max_workers = min(4, page_count)
+    pages = []
 
-            detections = predictor.predict(image, confidence_threshold=confidence_threshold)
-            pipeline.log_inference(image, detections)
-            pages.append({"page_num": page_num, "boxes": detections})
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(
+                    _process_page_pipeline,
+                    page_num,
+                    pdf_bytes,
+                    dpi,
+                    predictor,
+                    pipeline,
+                    confidence_threshold,
+                )
+                for page_num in range(page_count)
+            ]
+            for future in as_completed(futures):
+                pages.append(future.result())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed during concurrent PDF processing: {exc}") from exc
 
     pages.sort(key=lambda item: item["page_num"])
 

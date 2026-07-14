@@ -7,8 +7,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import mlflow
 from PIL import Image
+
+try:
+    import mlflow
+    MLFLOW_AVAILABLE = True
+except ImportError:
+    MLFLOW_AVAILABLE = False
 
 
 class MLOpsPipeline:
@@ -31,8 +36,9 @@ class MLOpsPipeline:
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.labels_dir.mkdir(parents=True, exist_ok=True)
 
-        mlflow.set_tracking_uri(self.mlflow_uri)
-        mlflow.set_experiment(self.experiment_name)
+        if MLFLOW_AVAILABLE and self.mlflow_uri:
+            mlflow.set_tracking_uri(self.mlflow_uri)
+            mlflow.set_experiment(self.experiment_name)
 
     def log_inference(self, image: Image.Image, detections: list[dict[str, Any]]) -> str:
         file_id = uuid.uuid4().hex
@@ -80,21 +86,23 @@ class MLOpsPipeline:
             self.is_training = True
 
         try:
-            mlflow.set_tracking_uri(self.mlflow_uri)
-            mlflow.set_experiment(self.experiment_name)
-
             root_dir = Path(__file__).resolve().parents[2]
             training_script = root_dir / "scripts" / "train.py"
             command = ["python", str(training_script), "--data-dir", str(self.inferences_dir)]
 
-            with mlflow.start_run(run_name="automated_retraining"):
-                mlflow.log_param("retrain_batch_size", self.retrain_batch_size)
-                mlflow.log_param("inference_count", self.count_logged_inferences())
-                subprocess.run(command, check=True, cwd=root_dir)
+            if MLFLOW_AVAILABLE and self.mlflow_uri:
+                mlflow.set_tracking_uri(self.mlflow_uri)
+                mlflow.set_experiment(self.experiment_name)
+                with mlflow.start_run(run_name="automated_retraining"):
+                    mlflow.log_param("retrain_batch_size", self.retrain_batch_size)
+                    mlflow.log_param("inference_count", self.count_logged_inferences())
+                    subprocess.run(command, check=True, cwd=root_dir)
 
-                candidate_model = root_dir / "models" / "best_yolov9s.onnx"
-                if candidate_model.exists():
-                    mlflow.log_artifact(str(candidate_model), artifact_path="model")
+                    candidate_model = root_dir / "models" / "best_yolov9s.onnx"
+                    if candidate_model.exists():
+                        mlflow.log_artifact(str(candidate_model), artifact_path="model")
+            else:
+                subprocess.run(command, check=True, cwd=root_dir)
 
         except subprocess.CalledProcessError:
             pass

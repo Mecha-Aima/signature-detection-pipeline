@@ -6,7 +6,15 @@ import shutil
 import sys
 from pathlib import Path
 
-from mlflow_rest import MlflowRestClient
+from app.core.mlflow_rest import (
+    configure_mlflow,
+    start_run,
+    log_params,
+    log_metrics,
+    log_artifact,
+    register_model,
+    end_run,
+)
 import yaml
 from sklearn.model_selection import train_test_split
 
@@ -86,7 +94,7 @@ def _validate_and_clean_label(label_path: Path, num_classes: int = 1) -> bool:
 
 
 def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
-   
+
     images_dir = data_dir / "images"
     labels_dir = data_dir / "labels"
 
@@ -125,7 +133,6 @@ def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
     train_stems, val_stems = train_test_split(
         stems, test_size=0.2, stratify=is_positive if sum(is_positive) > 1 else None, random_state=SEED,
     )
-
 
     dataset_dir = work_dir / "dataset"
     for split_name, split_stems in [("train", train_stems), ("val", val_stems)]:
@@ -180,24 +187,20 @@ def main():
         "seed": SEED,
         "run_type": "continued_finetune",
     }
-
-    if not args.mlflow_uri:
-        raise RuntimeError(
-            "MLFLOW_TRACKING_URI not found. Set it to your DagsHub MLflow URI "
-            "(https://dagshub.com/<username>/<repo>.mlflow) in .env -- see SETUP_README.md."
-        )
     mlflow_username = os.environ.get("DAGSHUB_USERNAME")
+    mlflow_repo = os.environ.get("DAGSHUB_REPO")
     mlflow_token = os.environ.get("DAGSHUB_TOKEN")
-    if not mlflow_username or not mlflow_token:
+    if not mlflow_username or not mlflow_repo or not mlflow_token:
         raise RuntimeError(
-            "DAGSHUB_USERNAME / DAGSHUB_TOKEN not found in environment. "
-            "Generate a token at dagshub.com > Settings > Tokens and add both to .env."
+            "DAGSHUB_USERNAME / DAGSHUB_REPO / DAGSHUB_TOKEN not found in environment. "
+            "Generate a token at dagshub.com > Settings > Tokens and add all three to .env."
         )
+    os.environ["MLFLOW_EXPERIMENT"] = args.experiment_name
 
-    mlflow_client = MlflowRestClient(args.mlflow_uri, username=mlflow_username, token=mlflow_token)
-    experiment_id = mlflow_client.get_or_create_experiment(args.experiment_name)
-    run_id = mlflow_client.start_run(experiment_id, run_name="yolov9s-retrain")
-    mlflow_client.log_params(run_id, params)
+    configure_mlflow()
+    active_run = start_run(run_name="yolov9s-retrain")
+    run_id = active_run.info.run_id
+    log_params(params)
 
     model = LibreYOLO(str(args.weights))  # <-- continues from the finetuned checkpoint, not vanilla
     results = model.train(
@@ -213,28 +216,36 @@ def main():
         name="yolov9s_retrain",
     )
 
-    mlflow_client.log_metrics(run_id, {
+    log_metrics({
         "final_loss": results["final_loss"],
         "best_mAP50": results["best_mAP50"],
         "best_mAP50_95": results["best_mAP50_95"],
         "best_epoch": results["best_epoch"],
     })
-
+    print("Training Results:", results)
     best_ckpt = Path(results["best_checkpoint"])
-    mlflow_client.log_artifact(run_id, str(best_ckpt), artifact_path="weights")
+    log_artifact(best_ckpt, artifact_path="weights")
 
-    onnx_path = Path(model.export(format="onnx"))
-    mlflow_client.log_artifact(run_id, str(onnx_path), artifact_path="weights")
-    mlflow_client.end_run(run_id, status="FINISHED")
+    onnx_path = None
+    try:
+        onnx_path = Path(model.export(format="onnx"))
+        log_artifact(onnx_path, artifact_path="weights")
+        register_model(
+            model_uri=f"runs:/{run_id}/model",
+            model_name="signature-detection-yolov9",
+        )
+    except Exception as exc:
+        print(f"WARNING: ONNX export/registration failed, continuing with .pt only: {exc}", file=sys.stderr)
+    finally:
+        end_run()
 
     metrics_summary = {
         "run_id": run_id,
         "best_mAP50": results["best_mAP50"],
         "best_mAP50_95": results["best_mAP50_95"],
         "new_pt_path": str(best_ckpt),
-        "new_onnx_path": str(onnx_path),
+        "new_onnx_path": str(onnx_path) if onnx_path else None,
     }
-
 
     next_cycle_pt = args.work_dir / "latest_checkpoint.pt"
     shutil.copy2(best_ckpt, next_cycle_pt)
@@ -243,7 +254,8 @@ def main():
     if args.deploy == "true":
         args.deploy_pt_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(best_ckpt, args.deploy_pt_path)
-        shutil.copy2(onnx_path, args.deploy_onnx_path)
+        if onnx_path is not None:
+            shutil.copy2(onnx_path, args.deploy_onnx_path)
         metrics_summary["deployed"] = True
         print(f"Deployed directly: {args.deploy_onnx_path}")
     else:
@@ -252,3 +264,5 @@ def main():
     print("RESULT_JSON:" + json.dumps(metrics_summary))
 
 
+if __name__ == "__main__":
+    main()

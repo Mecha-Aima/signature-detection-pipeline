@@ -136,8 +136,8 @@ class YOLOv9Predictor:
                     scores = objectness * best_scores
                     classes = best_cls
         elif raw.shape[1] == 5:
-            # [x, y, w, h, score]
-            xyxy_format = False
+            # [x1, y1, x2, y2, score] (the model outputs xyxy coordinates)
+            xyxy_format = True
             scores = raw[:, 4]
         else:
             return []
@@ -152,7 +152,7 @@ class YOLOv9Predictor:
         valid_idx = scores >= confidence_threshold
         boxes = boxes[valid_idx]
         scores = scores[valid_idx]
-        classes = np.zeros(scores.shape, dtype=int)
+        classes = classes[valid_idx]
 
         if boxes.size == 0:
             return []
