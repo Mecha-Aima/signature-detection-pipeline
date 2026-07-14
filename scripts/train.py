@@ -60,14 +60,20 @@ def parse_args():
     return p.parse_args()
 
 
-def _validate_and_clean_label(label_path: Path, num_classes: int = 1) -> bool:
+def _clean_label_lines(label_path: Path, num_classes: int = 1) -> list[str] | None:
+    """Validate and clean one label file's lines WITHOUT touching the file on
+    disk -- label_path is the original logged-inference label (the
+    source of truth), and callers are responsible for writing the returned
+    lines to their own working copy. Returns None if every line was garbage
+    (image should be excluded entirely); returns [] for a genuine negative
+    example (missing/empty file)."""
 
     if not label_path.exists():
-        return True  # missing file = negative example, valid
+        return []  # missing file = negative example, valid
 
     raw_lines = label_path.read_text().strip().splitlines()
     if not raw_lines:
-        return True  # empty file = negative example, valid
+        return []  # empty file = negative example, valid
 
     valid_lines = []
     for line in raw_lines:
@@ -87,10 +93,9 @@ def _validate_and_clean_label(label_path: Path, num_classes: int = 1) -> bool:
         valid_lines.append(line)
 
     if not valid_lines and raw_lines:
-        return False  # every line was garbage -- exclude this image entirely
+        return None  # every line was garbage -- exclude this image entirely
 
-    label_path.write_text("\n".join(valid_lines))
-    return True
+    return valid_lines
 
 
 def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
@@ -107,16 +112,23 @@ def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
 
     all_image_paths = sorted(images_dir.glob("*.jpg")) + sorted(images_dir.glob("*.png"))
 
-    image_paths = []
+    # Clean into memory only -- never mutate labels_dir, which is the
+    # original logged-inference data. Earlier code wrote cleaned lines back
+    # onto the source file directly, so any run of this script permanently
+    # rewrote (and could silently lose data from) data/inferences/labels/*.txt.
+    cleaned_labels: dict[str, list[str]] = {}
     skipped = []
     for p in all_image_paths:
-        if _validate_and_clean_label(labels_dir / f"{p.stem}.txt"):
-            image_paths.append(p)
-        else:
+        cleaned = _clean_label_lines(labels_dir / f"{p.stem}.txt")
+        if cleaned is None:
             skipped.append(p.name)
+        else:
+            cleaned_labels[p.stem] = cleaned
 
     if skipped:
         print(f"WARNING: skipped {len(skipped)} image(s) with malformed labels: {skipped}")
+
+    image_paths = [p for p in all_image_paths if p.stem in cleaned_labels]
 
     if not image_paths:
         raise RuntimeError(
@@ -127,8 +139,7 @@ def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
 
     stems = [p.stem for p in image_paths]
 
-    is_positive = [(labels_dir / f"{s}.txt").exists() and (labels_dir / f"{s}.txt").stat().st_size > 0
-                   for s in stems]
+    is_positive = [len(cleaned_labels[s]) > 0 for s in stems]
 
     train_stems, val_stems = train_test_split(
         stems, test_size=0.2, stratify=is_positive if sum(is_positive) > 1 else None, random_state=SEED,
@@ -143,11 +154,7 @@ def prepare_dataset(data_dir: Path, work_dir: Path) -> Path:
         for stem in split_stems:
             src_img = next(images_dir.glob(f"{stem}.*"))
             shutil.copy2(src_img, img_out / src_img.name)
-            src_lbl = labels_dir / f"{stem}.txt"
-            if src_lbl.exists():
-                shutil.copy2(src_lbl, lbl_out / f"{stem}.txt")
-            else:
-                (lbl_out / f"{stem}.txt").touch()  # empty label = negative example
+            (lbl_out / f"{stem}.txt").write_text("\n".join(cleaned_labels[stem]))
 
     data_yaml_path = dataset_dir / "data.yaml"
     with open(data_yaml_path, "w") as f:
@@ -214,7 +221,19 @@ def main():
         workers=4,
         project=str(args.work_dir / "runs"),
         name="yolov9s_retrain",
+        # LibreYOLO defaults to validating only every 10 epochs. Runs
+        # configured with fewer epochs than that (e.g. a quick smoke test)
+        # would otherwise never validate at all, silently reporting a
+        # meaningless best_mAP50_95 of 0.0 instead of a real score.
+        eval_interval=min(10, args.epochs),
     )
+
+    if not results.get("best_checkpoint"):
+        raise RuntimeError(
+            f"Training completed but no checkpoint was ever validated (best_checkpoint is "
+            f"unset). This means best_mAP50_95={results.get('best_mAP50_95')} is not a real "
+            f"score -- validation never ran. Full results: {results}."
+        )
 
     log_metrics({
         "final_loss": results["final_loss"],

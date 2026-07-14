@@ -103,6 +103,7 @@ def run_training(**kwargs):
         "modal", "run", str(PROJECT_ROOT / "scripts" / "modal_train.py"),
         "--data-dir", str(DATA_DIR),
         "--weights", str(CURRENT_WEIGHTS),
+        "--no-skip-mlflow",
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(PROJECT_ROOT))
     print(result.stdout)

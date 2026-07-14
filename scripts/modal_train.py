@@ -65,12 +65,13 @@ image = (
     # include them by default, so cv2's import fails with
     # "libGL.so.1: cannot open shared object file" without this.
     .apt_install("libgl1", "libglib2.0-0")
-    # No mlflow / mlflow-skinny package at all -- see scripts/mlflow_rest.py,
-    # which talks to the existing MLflow server via plain `requests` calls
-    # to its REST API instead. `requests` is the only tracking-related
-    # dependency this image needs.
-    .pip_install("libreyolo", "scikit-learn", "onnx", "pyyaml", "requests", "python-dotenv")
-    .add_local_file(Path(__file__).parent / "mlflow_rest.py", "/root/mlflow_rest.py")
+    # Ships app/core/mlflow_rest.py -- the same helper module scripts/train.py
+    # uses for its local runs -- into the remote image as mlflow_rest.py, so
+    # both training paths log to MLflow the same way. That module wraps the
+    # real `mlflow` client, so it (not just `requests`) needs to be installed
+    # remotely too.
+    .pip_install("libreyolo", "scikit-learn", "onnx", "pyyaml", "requests", "python-dotenv", "mlflow")
+    .add_local_file(Path(__file__).parent.parent / "app" / "core" / "mlflow_rest.py", "/root/mlflow_rest.py")
 )
 
 
@@ -85,7 +86,7 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
     import random
     import sys
     sys.path.insert(0, "/root")
-    from mlflow_rest import MlflowRestClient
+    from mlflow_rest import configure_mlflow, start_run, log_params, log_metrics, log_artifact, end_run
     from sklearn.model_selection import train_test_split
     from libreyolo import LibreYOLO
     import yaml
@@ -101,15 +102,18 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
     images_dir = data_dir / "images"
     labels_dir = data_dir / "labels"
 
-    def _validate_and_clean_label(label_path: Path, num_classes: int = 1) -> bool:
+    def _clean_label_lines(label_path: Path, num_classes: int = 1) -> list | None:
         """See scripts/train.py's version of this function for full rationale --
         catches malformed labels (bad class index, zero-size box) before they
-        reach training and crash CUDA with an opaque device-side assert."""
+        reach training and crash CUDA with an opaque device-side assert.
+        Does NOT touch label_path -- callers write the returned lines to
+        their own working copy, so the Volume's logged-inference labels are
+        never mutated in place."""
         if not label_path.exists():
-            return True
+            return []
         raw_lines = label_path.read_text().strip().splitlines()
         if not raw_lines:
-            return True
+            return []
         valid_lines = []
         for line in raw_lines:
             parts = line.split()
@@ -125,28 +129,28 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
                 continue
             valid_lines.append(line)
         if not valid_lines and raw_lines:
-            return False
-        label_path.write_text("\n".join(valid_lines))
-        return True
+            return None
+        return valid_lines
 
     all_image_paths = sorted(images_dir.glob("*.jpg")) + sorted(images_dir.glob("*.png"))
-    image_paths = []
+    cleaned_labels = {}
     skipped = []
     for p in all_image_paths:
-        if _validate_and_clean_label(labels_dir / f"{p.stem}.txt"):
-            image_paths.append(p)
-        else:
+        cleaned = _clean_label_lines(labels_dir / f"{p.stem}.txt")
+        if cleaned is None:
             skipped.append(p.name)
+        else:
+            cleaned_labels[p.stem] = cleaned
     if skipped:
         print(f"WARNING: skipped {len(skipped)} image(s) with malformed labels: {skipped}")
+    image_paths = [p for p in all_image_paths if p.stem in cleaned_labels]
     if not image_paths:
         raise RuntimeError(
             f"All {len(all_image_paths)} image(s) had malformed labels -- nothing valid to train on."
         )
 
     stems = [p.stem for p in image_paths]
-    is_positive = [(labels_dir / f"{s}.txt").exists() and (labels_dir / f"{s}.txt").stat().st_size > 0
-                   for s in stems]
+    is_positive = [len(cleaned_labels[s]) > 0 for s in stems]
 
     train_stems, val_stems = train_test_split(
         stems, test_size=0.2, stratify=is_positive if sum(is_positive) > 1 else None, random_state=SEED,
@@ -161,11 +165,7 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
         for stem in split_stems:
             src_img = next(images_dir.glob(f"{stem}.*"))
             shutil.copy2(src_img, img_out / src_img.name)
-            src_lbl = labels_dir / f"{stem}.txt"
-            if src_lbl.exists():
-                shutil.copy2(src_lbl, lbl_out / f"{stem}.txt")
-            else:
-                (lbl_out / f"{stem}.txt").touch()
+            (lbl_out / f"{stem}.txt").write_text("\n".join(cleaned_labels[stem]))
 
     data_yaml_path = dataset_dir / "data.yaml"
     with open(data_yaml_path, "w") as f:
@@ -180,11 +180,15 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
         print("SKIPPING MLflow logging (--skip-mlflow set) -- validating training pipeline only.")
         run_id = "no-mlflow-test-run"
     else:
-        mlflow_client = MlflowRestClient(mlflow_uri, username=mlflow_username, token=mlflow_token)
-        experiment_id = mlflow_client.get_or_create_experiment("signature-detection-yolov9s-retrain")
-        run_id = mlflow_client.start_run(experiment_id, run_name="yolov9s-retrain-modal")
+        os.environ["MLFLOW_TRACKING_URI"] = mlflow_uri
+        os.environ["DAGSHUB_USERNAME"] = mlflow_username
+        os.environ["DAGSHUB_TOKEN"] = mlflow_token
+        os.environ["MLFLOW_EXPERIMENT"] = "signature-detection-yolov9s-retrain"
+        configure_mlflow()
+        active_run = start_run(run_name="yolov9s-retrain-modal")
+        run_id = active_run.info.run_id
 
-        mlflow_client.log_params(run_id, {
+        log_params({
             "base_checkpoint": str(weights_path), "epochs": epochs, "batch": batch,
             "lr0": lr0, "imgsz": imgsz, "seed": SEED, "run_type": "continued_finetune_modal",
         })
@@ -194,38 +198,39 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
         data=str(data_yaml_path), imgsz=imgsz, epochs=epochs, batch=batch,
         lr0=lr0, optimizer="SGD", seed=SEED, workers=4,
         project=str(work_dir / "runs"), name="yolov9s_retrain",
+        # LibreYOLO defaults to validating only every 10 epochs. Runs
+        # configured with fewer epochs than that would otherwise never
+        # validate at all, silently reporting a meaningless best_mAP50_95
+        # of 0.0 instead of a real score.
+        eval_interval=min(10, epochs),
     )
 
+    if not results.get("best_checkpoint"):
+        # best_checkpoint stays unset only if validation never ran (or never
+        # improved). Either way, best_mAP50_95 here is not a trustworthy
+        # score -- fail loudly instead of silently falling back to the last
+        # checkpoint and reporting a fabricated 0.0 that the DAG's
+        # validate_new_model() gate would then discard for the wrong reason.
+        raise RuntimeError(
+            f"Training completed but no checkpoint was ever validated (best_checkpoint is "
+            f"unset). This means best_mAP50_95={results.get('best_mAP50_95')} is not a real "
+            f"score -- validation never ran. Full results: {results}."
+        )
+
     if not skip_mlflow:
-        mlflow_client.log_metrics(run_id, {
+        log_metrics({
             "final_loss": results["final_loss"],
             "best_mAP50": results["best_mAP50"],
             "best_mAP50_95": results["best_mAP50_95"],
         })
 
-    if not results.get("best_checkpoint"):
-        # With very small/quick test runs (few images, few epochs), LibreYOLO
-        # may never record a "best" checkpoint if validation never improved
-        # or ran at all. Fall back to whatever it did save, and fail loudly
-        # with the actual keys present if there's truly nothing to use --
-        # better than a bare "NoneType" TypeError.
-        print(f"WARNING: 'best_checkpoint' was None. Full results keys: {list(results.keys())}")
-        fallback = results.get("last_checkpoint") or results.get("checkpoint")
-        if not fallback:
-            raise RuntimeError(
-                f"No usable checkpoint returned by training. Full results: {results}. "
-                "This can happen with very small test datasets/few epochs -- try more images "
-                "or more epochs for a real run."
-            )
-        best_ckpt = Path(fallback)
-    else:
-        best_ckpt = Path(results["best_checkpoint"])
+    best_ckpt = Path(results["best_checkpoint"])
     onnx_path = Path(model.export(format="onnx"))
 
     if not skip_mlflow:
-        mlflow_client.log_artifact(run_id, str(best_ckpt), artifact_path="weights")
-        mlflow_client.log_artifact(run_id, str(onnx_path), artifact_path="weights")
-        mlflow_client.end_run(run_id, status="FINISHED")
+        log_artifact(best_ckpt, artifact_path="weights")
+        log_artifact(onnx_path, artifact_path="weights")
+        end_run(status="FINISHED")
     else:
         print("SKIPPING artifact/metric upload to MLflow (--skip-mlflow set).")
 
@@ -246,7 +251,7 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
 
 @app.local_entrypoint()
 def main(data_dir: str = "data/inferences", weights: str = "models/best_yolov9s.pt",
-         epochs: int = 15, batch: int = 8, lr0: float = 0.001, imgsz: int = 960,
+         epochs: int = 15, batch: int = 8, lr0: float = 0.01, imgsz: int = 960,
          mlflow_uri: str = None, skip_mlflow: bool = True):
     """
     Runs locally: uploads data + checkpoint to the Volume, calls the remote
