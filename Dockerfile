@@ -31,9 +31,9 @@ RUN useradd -m -r -u 1001 appuser \
 # Copy python dependencies from builder to appuser home
 COPY --from=builder --chown=1001:1001 /root/.local /home/appuser/.local
 
-# Copy application files and scripts with correct permissions
+# Copy serving application files only. Training/deploy scripts stay out of the
+# runtime image so the inference container remains small and CPU-only.
 COPY --chown=1001:1001 app/ /app/app/
-COPY --chown=1001:1001 scripts/ /app/scripts/
 
 USER appuser
 

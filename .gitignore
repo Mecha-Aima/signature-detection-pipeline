@@ -203,3 +203,7 @@ mlruns/
 
 .DS_Store
 logs/
+
+# Build artifacts
+runs/retrain/latest_checkpoint.*
+.DS_Store

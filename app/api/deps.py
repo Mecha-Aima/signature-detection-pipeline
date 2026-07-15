@@ -3,6 +3,7 @@ from pathlib import Path
 
 from app.config import Settings
 from app.core.model import YOLOv9Predictor
+from app.core.model_resolver import resolve_model_path
 from app.core.pipeline import MLOpsPipeline
 
 
@@ -17,7 +18,7 @@ def get_predictor() -> YOLOv9Predictor:
     """Return a singleton YOLOv9 predictor instance for the API."""
     settings = get_settings()
     return YOLOv9Predictor(
-        model_path=settings.SIGNO_MODEL_PATH,
+        model_path=resolve_model_path(settings),
         cpu_cores=settings.SIGNO_MODAL_CPU_CORES,
     )
 

@@ -279,7 +279,7 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
 
 @app.local_entrypoint()
 def main(data_dir: str = "data/inferences", weights: str = "models/best_yolov9s.pt",
-         epochs: int = 15, batch: int = 8, lr0: float = 0.001, imgsz: int = 960,
+         epochs: int = 20, batch: int = 8, lr0: float = 0.001, imgsz: int = 960,
          mlflow_uri: str = None, skip_mlflow: bool = True):
     """
     Runs locally: uploads data + checkpoint to the Volume, calls the remote

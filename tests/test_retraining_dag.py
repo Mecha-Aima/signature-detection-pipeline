@@ -1,6 +1,7 @@
 
 import importlib.util
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -10,11 +11,69 @@ DAG_PATH = REPO_ROOT / "dags" / "retraining_pipeline_dag.py"
 
 
 def _load_dag_module():
+    _install_airflow_test_stubs()
     spec = importlib.util.spec_from_file_location("retraining_pipeline_dag", DAG_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules["retraining_pipeline_dag"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _install_airflow_test_stubs():
+    if "airflow" in sys.modules:
+        return
+
+    airflow_module = types.ModuleType("airflow")
+    operators_module = types.ModuleType("airflow.operators")
+    python_module = types.ModuleType("airflow.operators.python")
+    empty_module = types.ModuleType("airflow.operators.empty")
+
+    class FakeDAG:
+        def __init__(self, dag_id, **kwargs):
+            self.dag_id = dag_id
+            self.tasks = []
+            self.task_ids = []
+
+        def add_task(self, task):
+            self.tasks.append(task)
+            self.task_ids.append(task.task_id)
+
+        def get_task(self, task_id):
+            return next(task for task in self.tasks if task.task_id == task_id)
+
+        def test_cycle(self):
+            return None
+
+    class FakeOperator:
+        def __init__(self, task_id, dag=None, trigger_rule="all_success", **kwargs):
+            self.task_id = task_id
+            self.trigger_rule = trigger_rule
+            self.downstream = []
+            if dag is not None:
+                dag.add_task(self)
+
+        def __rshift__(self, other):
+            self.downstream.append(other)
+            return other
+
+    class FakePythonOperator(FakeOperator):
+        pass
+
+    class FakeBranchPythonOperator(FakeOperator):
+        pass
+
+    class FakeEmptyOperator(FakeOperator):
+        pass
+
+    airflow_module.DAG = FakeDAG
+    python_module.PythonOperator = FakePythonOperator
+    python_module.BranchPythonOperator = FakeBranchPythonOperator
+    empty_module.EmptyOperator = FakeEmptyOperator
+
+    sys.modules["airflow"] = airflow_module
+    sys.modules["airflow.operators"] = operators_module
+    sys.modules["airflow.operators.python"] = python_module
+    sys.modules["airflow.operators.empty"] = empty_module
 
 
 @pytest.fixture(scope="module")
@@ -52,8 +111,8 @@ def test_dag_file_parses_without_import_errors(dag_module):
 def test_dag_has_expected_tasks(dag_module):
     expected_task_ids = {
         "check_inference_count", "decide_retrain", "skip_retrain",
-        "run_training", "validate_new_model", "promote_model",
-        "discard_model", "notify_api_reload", "done",
+        "sync_current_weights", "run_training", "validate_new_model",
+        "promote_model", "dispatch_deployment", "discard_model", "done",
     }
     actual_task_ids = set(dag_module.dag.task_ids)
     assert actual_task_ids == expected_task_ids
@@ -106,7 +165,7 @@ def test_decide_retrain_at_threshold_trains(dag_module, monkeypatch):
     ti = FakeTI()
     ti.xcom_push(key="inference_count", value=1000)
     result = dag_module.decide_retrain(ti=ti)
-    assert result == "run_training"
+    assert result == "sync_current_weights"
 
 
 # ---------------------------------------------------------------------------
@@ -152,20 +211,35 @@ def test_validate_new_model_worse_than_baseline_discards(dag_module, tmp_path, m
 
 
 # ---------------------------------------------------------------------------
-# 2. LOGIC TESTS -- promote_model (real file operations)
+# 2. LOGIC TESTS -- promote_model / dispatch_deployment
 # ---------------------------------------------------------------------------
 
-def test_promote_model_copies_files_to_deployment_paths(dag_module, tmp_path, monkeypatch):
+def test_promote_model_uploads_to_hf_and_records_revision(dag_module, tmp_path, monkeypatch):
     new_pt = tmp_path / "source" / "new.pt"
     new_onnx = tmp_path / "source" / "new.onnx"
     new_pt.parent.mkdir(parents=True)
     new_pt.write_bytes(b"fake pt weights")
     new_onnx.write_bytes(b"fake onnx weights")
 
-    deploy_pt = tmp_path / "models" / "best_yolov9s.pt"
-    deploy_onnx = tmp_path / "models" / "best_yolov9s.onnx"
-    monkeypatch.setattr(dag_module, "CURRENT_WEIGHTS", deploy_pt)
-    monkeypatch.setattr(dag_module, "CURRENT_ONNX", deploy_onnx)
+    uploads = []
+
+    class FakeCommit:
+        oid = "abc123revision"
+
+    class FakeHfApi:
+        def __init__(self, token):
+            assert token == "hf-token"
+
+        def create_repo(self, **kwargs):
+            assert kwargs["repo_id"] == dag_module.HF_REPO_ID
+
+        def upload_file(self, **kwargs):
+            uploads.append(kwargs["path_in_repo"])
+            return FakeCommit()
+
+    monkeypatch.setenv("HF_TOKEN", "hf-token")
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.setattr(dag_module, "HfApi", FakeHfApi)
 
     ti = FakeTI()
     ti.xcom_push(key="training_result", value={
@@ -173,45 +247,31 @@ def test_promote_model_copies_files_to_deployment_paths(dag_module, tmp_path, mo
     })
     dag_module.promote_model(ti=ti)
 
-    assert deploy_pt.exists()
-    assert deploy_pt.read_bytes() == b"fake pt weights"
-    assert deploy_onnx.exists()
-    assert deploy_onnx.read_bytes() == b"fake onnx weights"
+    assert uploads == [dag_module.HF_WEIGHTS_FILE, dag_module.HF_MODEL_FILE]
+    assert ti.xcom_pull(key="model_revision") == "abc123revision"
 
 
-# ---------------------------------------------------------------------------
-# 2. LOGIC TESTS -- notify_api_reload (mocked HTTP call)
-# ---------------------------------------------------------------------------
-
-def test_notify_api_reload_success(dag_module, monkeypatch, capsys):
+def test_dispatch_deployment_posts_repository_dispatch(dag_module, monkeypatch):
     class FakeResponse:
         def raise_for_status(self):
             pass
 
-        def json(self):
-            return {"status": "reloaded", "model_path": "models/best_yolov9s.onnx"}
+    captured = {}
 
-    def fake_post(url, timeout):
-        assert url == "http://app:8000/api/v1/admin/reload-model"
+    def fake_post(url, headers, json, timeout):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
         return FakeResponse()
 
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.setenv("GITHUB_DISPATCH_TOKEN", "gh-token")
     monkeypatch.setattr("requests.post", fake_post)
-    dag_module.notify_api_reload(ti=FakeTI())
-    captured = capsys.readouterr()
-    assert "FastAPI reloaded model" in captured.out
+    ti = FakeTI()
+    ti.xcom_push(key="model_revision", value="abc123revision")
 
+    dag_module.dispatch_deployment(ti=ti)
 
-def test_notify_api_reload_handles_connection_failure_gracefully(dag_module, monkeypatch, capsys):
-    """
-    The DAG should NOT crash if the API is unreachable -- the model is
-    already promoted on disk at this point, so a failed notification is a
-    warning, not a pipeline failure. See the comment in notify_api_reload
-    for why this is a deliberate design choice.
-    """
-    def fake_post(url, timeout):
-        raise ConnectionError("API unreachable")
-
-    monkeypatch.setattr("requests.post", fake_post)
-    dag_module.notify_api_reload(ti=FakeTI())  # must not raise
-    captured = capsys.readouterr()
-    assert "WARNING" in captured.out
+    assert captured["url"] == "https://api.github.com/repos/owner/repo/dispatches"
+    assert captured["json"]["event_type"] == "model_promoted"
+    assert captured["json"]["client_payload"]["model_revision"] == "abc123revision"

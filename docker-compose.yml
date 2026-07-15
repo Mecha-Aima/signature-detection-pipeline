@@ -11,7 +11,6 @@ services:
 
     volumes:
       - ./app:/app/app
-      - ./scripts:/app/scripts
       - ./data:/app/data
       - ./models:/app/models
 
@@ -21,6 +20,8 @@ services:
       HF_REPO_ID: ${HF_REPO_ID:-Netsol-Interns/signo-signature-detection-model}
       HF_MODEL_FILE: ${HF_MODEL_FILE:-best_yolov9s.onnx}
       HF_TOKEN: ${HF_TOKEN:-}
+      SIGNO_MODEL_REVISION: ${SIGNO_MODEL_REVISION:-}
+      SIGNO_MODEL_CACHE_DIR: /app/models
 
       SIGNO_MAX_UPLOAD_MB: 50
       SIGNO_DEFAULT_CONFIDENCE_THRESHOLD: 0.5

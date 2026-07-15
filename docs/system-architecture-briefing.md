@@ -48,42 +48,42 @@ This briefing is based on direct code inspection of:
 ```mermaid
 flowchart TD
     U[Client / UI] -->|POST /api/v1/inference/image| API[FastAPI App]
-    API --> DEP[Dependency Layer<br/>get_predictor + get_mlops_pipeline]
-    DEP --> PRED[YOLOv9Predictor<br/>ONNX Runtime CPU]
+    API --> DEP["Dependency Layer<br/>get_predictor + get_mlops_pipeline"]
+    DEP --> PRED["YOLOv9Predictor<br/>ONNX Runtime CPU"]
     PRED --> RES[Inference Boxes]
     API --> LOG[MLOpsPipeline.log_inference]
-    LOG --> DI[(data/inferences/images)]
-    LOG --> DL[(data/inferences/labels)]
+    LOG --> DI[("data/inferences/images")]
+    LOG --> DL[("data/inferences/labels")]
 
     %% Reactive in-app retraining path
-    LOG --> RC{count >= retrain_batch_size?<br/>default 1000}
+    LOG --> RC{"count >= retrain_batch_size?<br/>default 1000"}
     RC -->|Yes| RTH[Background Thread]
     RTH --> TRN[scripts/train.py]
-    TRN --> RPT[(runs/retrain + artifacts)]
-    TRN --> MLOCAL[(models/best_yolov9s.pt/.onnx)<br/>if --deploy true]
+    TRN --> RPT[("runs/retrain + artifacts")]
+    TRN --> MLOCAL[("models/best_yolov9s.pt/.onnx<br/>if --deploy true")]
 
     %% Airflow orchestrated path
     subgraph AF[Airflow DAG: signature_detection_retraining @hourly]
-      A1[check_inference_count] --> A2{decide_retrain<br/>threshold=1}
+      A1[check_inference_count] --> A2{"decide_retrain<br/>threshold=1"}
       A2 -->|skip| A3[skip_retrain]
-      A2 -->|train| A4[run_training<br/>modal run scripts/modal_train.py --no-skip-mlflow]
-      A4 --> A5{validate_new_model<br/>compare holdout_mAP50_95 vs baseline_mAP.json}
+      A2 -->|train| A4["run_training<br/>modal run scripts/modal_train.py --no-skip-mlflow"]
+      A4 --> A5{"validate_new_model<br/>compare best_mAP50_95 vs baseline_mAP.json"}
       A5 -->|better| A6[promote_model]
       A5 -->|worse| A7[discard_model]
-      A6 --> A8[notify_api_reload<br/>POST /api/v1/admin/reload-model]
+      A6 --> A8["notify_api_reload<br/>POST /api/v1/admin/reload-model"]
     end
 
     DI --> A1
     DL --> A1
 
     %% Modal training internals
-    A4 --> MVU[Upload data + current weights<br/>to Modal Volume]
-    MVU --> MGPU[Modal GPU Function (T4)<br/>train_on_modal]
-    MGPU --> MVD[Download best.pt / best.onnx<br/>to runs/retrain/latest_checkpoint.*]
+    A4 --> MVU["Upload data + current weights<br/>to Modal Volume"]
+    MVU --> MGPU["Modal GPU Function (T4)<br/>train_on_modal"]
+    MGPU --> MVD["Download best.pt / best.onnx<br/>to runs/retrain/latest_checkpoint.*"]
     MVD --> A5
-    A6 --> MDEP[(models/best_yolov9s.pt/.onnx)]
+    A6 --> MDEP[("models/best_yolov9s.pt/.onnx")]
     MDEP --> A8
-    A8 --> CLR[get_predictor.cache_clear + reload from disk]
+    A8 --> CLR["get_predictor.cache_clear + reload from disk"]
     CLR --> PRED
 ```
 

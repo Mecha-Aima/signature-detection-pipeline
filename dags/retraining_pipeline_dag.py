@@ -11,17 +11,11 @@ and immediately swaps in whatever comes out. That's simple, but it means a
 single bad retrain (e.g. a batch of mislabeled inferences) goes straight to
 production with no check.
 
-This DAG adds an ORCHESTRATED path on a schedule, with one deliberate
-difference from the README's description: a VALIDATION GATE. The new model
-is only promoted to production if it actually beats the currently deployed
-model's metrics. This is a standard MLOps safety practice, and a design
-choice worth flagging explicitly to your mentor -- it's not just a
-translation of pipeline.py's TODO comments into Airflow, it changes the
-promotion contract on purpose.
-
-You can run the reactive background-thread path and this DAG side by side:
-whichever a project prefers can be the primary path, with the other as a
-fallback or disabled entirely.
+This DAG is the only production retraining path. The FastAPI app logs
+inferences but does not train. This DAG checks the logged data volume, runs
+GPU training on Modal, validates against a holdout set, uploads promoted
+weights to Hugging Face, then dispatches GitHub Actions to deploy the exact
+model revision.
 
 TASK FLOW
 ---------
@@ -29,7 +23,7 @@ check_inference_count
         |
 decide_retrain (branch)
     /            \\
-prepare_dataset   skip_retrain
+sync_current_weights   skip_retrain
     |
 run_training
     |
@@ -37,7 +31,7 @@ validate_new_model (branch)
     /                \\
 promote_model      discard_model
     |                   |
-notify_api_reload       |
+dispatch_deployment     |
     \\_________  _______/
               done
 """
@@ -45,30 +39,31 @@ notify_api_reload       |
 from __future__ import annotations
 
 import json
-import shutil
+import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
+import mlflow
 import requests
 from airflow import DAG
 from airflow.operators.python import BranchPythonOperator, PythonOperator
 from airflow.operators.empty import EmptyOperator
+from huggingface_hub import HfApi, hf_hub_download
 
 
 PROJECT_ROOT = Path("/opt/airflow/project")
 DATA_DIR = PROJECT_ROOT / "data" / "inferences"
 HOLDOUT_DIR = PROJECT_ROOT / "data" / "holdout"
-CURRENT_WEIGHTS = PROJECT_ROOT / "models" / "best_yolov9s.pt"
-CURRENT_ONNX = PROJECT_ROOT / "models" / "best_yolov9s.onnx"
-RETRAIN_THRESHOLD = 1
-TRAIN_SCRIPT = PROJECT_ROOT / "scripts" / "train.py"
+CURRENT_WEIGHTS = PROJECT_ROOT / "runs" / "retrain" / "current_hf_weights.pt"
+RETRAIN_THRESHOLD = 150
 WORK_DIR = PROJECT_ROOT / "runs" / "retrain"
-# "app" is the FastAPI service's hostname on the shared Docker network -- both
-# docker-compose.yml (the app) and docker-compose-airflow.yaml (this DAG) live
-# in the same project root with no project-name override, so Compose puts them
-# on the same default network and this hostname resolves.
-API_RELOAD_URL = "http://app:8000/api/v1/admin/reload-model"
+HF_REPO_ID = os.environ.get("HF_REPO_ID", "Netsol-Interns/signo-signature-detection-model")
+HF_MODEL_FILE = os.environ.get("HF_MODEL_FILE", "best_yolov9s.onnx")
+HF_WEIGHTS_FILE = os.environ.get("HF_WEIGHTS_FILE", "best_yolov9s.pt")
+DOCKERHUB_REPOSITORY = os.environ.get("DOCKERHUB_REPOSITORY", "signo/signature-detection-pipeline")
+APP_IMAGE_TAG = os.environ.get("APP_IMAGE_TAG", "prod")
+GITHUB_API_URL = "https://api.github.com"
 
 default_args = {
     "owner": "signature-detection-team",
@@ -95,11 +90,50 @@ def check_inference_count(**kwargs):
 
 def decide_retrain(**kwargs):
     count = kwargs["ti"].xcom_pull(key="inference_count", task_ids="check_inference_count")
-    return "skip_retrain" if count < RETRAIN_THRESHOLD else "run_training"
+    return "skip_retrain" if count < RETRAIN_THRESHOLD else "sync_current_weights"
+
+
+def _require_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"{name} is required for the CI/CD retraining pipeline.")
+    return value
+
+
+def _configure_mlflow() -> None:
+    tracking_uri = os.environ.get("MLFLOW_TRACKING_URI")
+    experiment = os.environ.get("MLFLOW_EXPERIMENT")
+    username = os.environ.get("DAGSHUB_USERNAME")
+    token = os.environ.get("DAGSHUB_TOKEN")
+    if not tracking_uri or not experiment:
+        print("MLflow promotion logging skipped: MLFLOW_TRACKING_URI/MLFLOW_EXPERIMENT not set.")
+        return
+    if username and token:
+        os.environ["MLFLOW_TRACKING_USERNAME"] = username
+        os.environ["MLFLOW_TRACKING_PASSWORD"] = token
+    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_experiment(experiment)
+
+
+def sync_current_weights(**kwargs):
+    token = _require_env("HF_TOKEN")
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    downloaded_path = hf_hub_download(
+        repo_id=HF_REPO_ID,
+        filename=HF_WEIGHTS_FILE,
+        repo_type="model",
+        revision=os.environ.get("SIGNO_MODEL_REVISION") or "main",
+        token=token,
+        local_dir=WORK_DIR,
+    )
+    source = Path(downloaded_path)
+    if source != CURRENT_WEIGHTS:
+        CURRENT_WEIGHTS.write_bytes(source.read_bytes())
+    kwargs["ti"].xcom_push(key="current_weights_path", value=str(CURRENT_WEIGHTS))
+    print(f"Synced current HF weights to {CURRENT_WEIGHTS}")
 
 
 def run_training(**kwargs):
-    
     cmd = [
         "modal", "run", str(PROJECT_ROOT / "scripts" / "modal_train.py"),
         "--data-dir", str(DATA_DIR),
@@ -191,10 +225,40 @@ def promote_model(**kwargs):
     new_pt = Path(training_result["new_pt_path"])
     new_onnx = Path(training_result["new_onnx_path"])
 
-    CURRENT_WEIGHTS.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(new_pt, CURRENT_WEIGHTS)
-    shutil.copy2(new_onnx, CURRENT_ONNX)
-    print(f"Promoted new model to {CURRENT_ONNX} and {CURRENT_WEIGHTS}")
+    token = _require_env("HF_TOKEN")
+    api = HfApi(token=token)
+    api.create_repo(repo_id=HF_REPO_ID, repo_type="model", private=True, exist_ok=True)
+    commit_message = f"Promote retrained model {training_result['run_id']}"
+
+    api.upload_file(
+        path_or_fileobj=str(new_pt),
+        path_in_repo=HF_WEIGHTS_FILE,
+        repo_id=HF_REPO_ID,
+        repo_type="model",
+        token=token,
+        commit_message=commit_message,
+    )
+    commit_info = api.upload_file(
+        path_or_fileobj=str(new_onnx),
+        path_in_repo=HF_MODEL_FILE,
+        repo_id=HF_REPO_ID,
+        repo_type="model",
+        token=token,
+        commit_message=commit_message,
+    )
+    model_revision = commit_info.oid
+    kwargs["ti"].xcom_push(key="model_revision", value=model_revision)
+
+    _configure_mlflow()
+    if os.environ.get("MLFLOW_TRACKING_URI") and os.environ.get("MLFLOW_EXPERIMENT"):
+        with mlflow.start_run(run_name="hf-model-promotion"):
+            mlflow.log_param("promotion_source_run_id", training_result["run_id"])
+            mlflow.log_param("hf_repo_id", HF_REPO_ID)
+            mlflow.log_param("hf_revision", model_revision)
+            mlflow.log_metric("promoted_holdout_mAP50_95", training_result.get("holdout_mAP50_95") or 0.0)
+            mlflow.log_metric("promoted_holdout_mAP50", training_result.get("holdout_mAP50") or 0.0)
+
+    print(f"Uploaded promoted weights to {HF_REPO_ID} at revision {model_revision}")
 
 
 def discard_model(**kwargs):
@@ -205,15 +269,35 @@ def discard_model(**kwargs):
     )
 
 
-def notify_api_reload(**kwargs):
-    """
-    Calls the FastAPI app's admin endpoint (app/api/endpoints.py::reload_model)
-    to clear its cached YOLOv9Predictor and reload the ONNX session from the
-    weights promote_model just wrote to disk.
-    """
-    response = requests.post(API_RELOAD_URL, timeout=30)
+def dispatch_deployment(**kwargs):
+    model_revision = kwargs["ti"].xcom_pull(key="model_revision", task_ids="promote_model")
+    if not model_revision:
+        raise RuntimeError("promote_model did not publish a model_revision.")
+
+    repository = _require_env("GITHUB_REPOSITORY")
+    token = _require_env("GITHUB_DISPATCH_TOKEN")
+    url = f"{GITHUB_API_URL}/repos/{repository}/dispatches"
+    payload = {
+        "event_type": "model_promoted",
+        "client_payload": {
+            "image_tag": APP_IMAGE_TAG,
+            "model_revision": model_revision,
+            "hf_repo_id": HF_REPO_ID,
+            "source": "airflow",
+        },
+    }
+    response = requests.post(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        json=payload,
+        timeout=30,
+    )
     response.raise_for_status()
-    print(f"Reloaded model via {API_RELOAD_URL}: {response.json()}")
+    print(f"Dispatched GitHub deployment for model revision {model_revision}")
 
 
 def skip_retrain(**kwargs):
@@ -244,6 +328,12 @@ train_task = PythonOperator(
     dag=dag,
 )
 
+sync_weights_task = PythonOperator(
+    task_id="sync_current_weights",
+    python_callable=sync_current_weights,
+    dag=dag,
+)
+
 validate_task = BranchPythonOperator(
     task_id="validate_new_model",
     python_callable=validate_new_model,
@@ -262,9 +352,9 @@ discard_task = PythonOperator(
     dag=dag,
 )
 
-notify_task = PythonOperator(
-    task_id="notify_api_reload",
-    python_callable=notify_api_reload,
+dispatch_task = PythonOperator(
+    task_id="dispatch_deployment",
+    python_callable=dispatch_deployment,
     dag=dag,
 )
 
@@ -276,6 +366,6 @@ done_task = EmptyOperator(
 
 check_task >> decide_task
 decide_task >> skip_task >> done_task
-decide_task >> train_task >> validate_task
-validate_task >> promote_task >> notify_task >> done_task
+decide_task >> sync_weights_task >> train_task >> validate_task
+validate_task >> promote_task >> dispatch_task >> done_task
 validate_task >> discard_task >> done_task
