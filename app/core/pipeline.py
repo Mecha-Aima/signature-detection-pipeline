@@ -1,19 +1,11 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
-import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
-
-try:
-    import mlflow
-    MLFLOW_AVAILABLE = True
-except ImportError:
-    MLFLOW_AVAILABLE = False
 
 
 class MLOpsPipeline:
@@ -31,14 +23,9 @@ class MLOpsPipeline:
         self.mlflow_uri = mlflow_uri
         self.experiment_name = experiment_name
         self.is_training = False
-        self._training_lock = threading.Lock()
 
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.labels_dir.mkdir(parents=True, exist_ok=True)
-
-        if MLFLOW_AVAILABLE and self.mlflow_uri:
-            mlflow.set_tracking_uri(self.mlflow_uri)
-            mlflow.set_experiment(self.experiment_name)
 
     def log_inference(self, image: Image.Image, detections: list[dict[str, Any]]) -> str:
         file_id = uuid.uuid4().hex
@@ -61,7 +48,6 @@ class MLOpsPipeline:
             )
 
         label_path.write_text("\n".join(lines), encoding="utf-8")
-        self.check_and_trigger_retraining()
         return file_id
 
     def count_logged_inferences(self) -> int:
@@ -73,43 +59,7 @@ class MLOpsPipeline:
         return len(image_files)
 
     def check_and_trigger_retraining(self) -> None:
-        if self.is_training:
-            return
-
-        if self.count_logged_inferences() >= self.retrain_batch_size:
-            threading.Thread(target=self._run_retraining_cycle, daemon=True).start()
-
-    def _run_retraining_cycle(self) -> None:
-        with self._training_lock:
-            if self.is_training:
-                return
-            self.is_training = True
-
-        try:
-            root_dir = Path(__file__).resolve().parents[2]
-            training_script = root_dir / "scripts" / "train.py"
-            command = ["python", str(training_script), "--data-dir", str(self.inferences_dir)]
-
-            if MLFLOW_AVAILABLE and self.mlflow_uri:
-                mlflow.set_tracking_uri(self.mlflow_uri)
-                mlflow.set_experiment(self.experiment_name)
-                with mlflow.start_run(run_name="automated_retraining"):
-                    mlflow.log_param("retrain_batch_size", self.retrain_batch_size)
-                    mlflow.log_param("inference_count", self.count_logged_inferences())
-                    subprocess.run(command, check=True, cwd=root_dir)
-
-                    candidate_model = root_dir / "models" / "best_yolov9s.onnx"
-                    if candidate_model.exists():
-                        mlflow.log_artifact(str(candidate_model), artifact_path="model")
-            else:
-                subprocess.run(command, check=True, cwd=root_dir)
-
-        except subprocess.CalledProcessError:
-            pass
-        except Exception:
-            pass
-        finally:
-            self.is_training = False
+        return None
 
     def export_retrained_model(self, destination: Path) -> None:
         model_path = Path(__file__).resolve().parents[2] / "models" / "best_yolov9s.onnx"

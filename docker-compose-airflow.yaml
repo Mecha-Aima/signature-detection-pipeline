@@ -40,13 +40,22 @@ x-airflow-common:
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
     AIRFLOW__API_AUTH__JWT_SECRET: "secure-jwt-secret-key-for-airflow-3-pipeline"
     # Project-specific credentials, read from this folder's .env file.
-    # No mlflow/torch/cuda packages needed in THIS image -- see
-    # Dockerfile.airflow's comments for why (training runs on Modal).
+    # No torch/cuda packages needed in THIS image -- training runs on Modal.
+    # MLflow and huggingface_hub are lightweight orchestration clients for
+    # promotion metadata and HF upload/download.
     MODAL_TOKEN_ID: ${MODAL_TOKEN_ID}
     MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET}
     MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
     DAGSHUB_USERNAME: ${DAGSHUB_USERNAME}
     DAGSHUB_TOKEN: ${DAGSHUB_TOKEN}
+    HF_TOKEN: ${HF_TOKEN}
+    HF_REPO_ID: ${HF_REPO_ID:-Netsol-Interns/signo-signature-detection-model}
+    HF_MODEL_FILE: ${HF_MODEL_FILE:-best_yolov9s.onnx}
+    HF_WEIGHTS_FILE: ${HF_WEIGHTS_FILE:-best_yolov9s.pt}
+    GITHUB_REPOSITORY: ${GITHUB_REPOSITORY}
+    GITHUB_DISPATCH_TOKEN: ${GITHUB_DISPATCH_TOKEN}
+    DOCKERHUB_REPOSITORY: ${DOCKERHUB_REPOSITORY}
+    APP_IMAGE_TAG: ${APP_IMAGE_TAG:-prod}
     # Airflow 3.x uses SimpleAuthManager by default (FAB was removed).
     # Format: comma-separated "username:role" pairs. Valid roles: viewer, user, op, admin.
     # Passwords are auto-generated on first start -- check apiserver logs for the password,

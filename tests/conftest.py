@@ -1,7 +1,6 @@
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-import fitz
 
 from app.main import app
 from app.api.deps import get_predictor, get_mlops_pipeline
@@ -49,14 +48,3 @@ def mock_image():
     # Return a 100x100 white PIL Image
     return Image.new("RGB", (100, 100), color="white")
 
-@pytest.fixture
-def mock_pdf():
-    # Create a 2-page dummy PDF using PyMuPDF (fitz)
-    doc = fitz.open()
-    for _ in range(2):
-        page = doc.new_page(width=200, height=200)
-        rect = fitz.Rect(50, 50, 150, 150)
-        page.draw_rect(rect, color=(1, 0, 0), fill=(0, 1, 0))
-    pdf_bytes = doc.write()
-    doc.close()
-    return pdf_bytes

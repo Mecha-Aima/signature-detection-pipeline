@@ -12,9 +12,11 @@ from app.api.endpoints import router as api_router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Warm up dependencies so the ONNX model session is created once.
-    predictor = get_predictor()
-    _ = predictor.session
-    _ = get_mlops_pipeline()
+    predictor_factory = app.dependency_overrides.get(get_predictor, get_predictor)
+    pipeline_factory = app.dependency_overrides.get(get_mlops_pipeline, get_mlops_pipeline)
+    predictor = predictor_factory()
+    _ = getattr(predictor, "session", None)
+    _ = pipeline_factory()
     yield
 
 

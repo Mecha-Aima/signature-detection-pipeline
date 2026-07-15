@@ -5,12 +5,21 @@ import modal
 # Resolve paths relative to this script
 project_root = Path(__file__).resolve().parents[1]
 dotenv_path = project_root / ".env"
-dockerfile_path = project_root / "Dockerfile"
+dockerhub_repository = os.environ.get("DOCKERHUB_REPOSITORY", "signo/signature-detection-pipeline")
+image_tag = os.environ.get("IMAGE_TAG") or os.environ.get("APP_IMAGE_TAG", "prod")
+model_revision = os.environ.get("SIGNO_MODEL_REVISION") or os.environ.get("MODEL_REVISION")
 
-# Build the remote container environment from the local Dockerfile
+# Deploy the already-built serving image. GitHub Actions owns build/push; Modal
+# only receives the selected app image tag and HF model revision.
 image = (
-    modal.Image.from_dockerfile(dockerfile_path)
-    .env({"PYTHONPATH": "/home/appuser/.local/lib/python3.11/site-packages"})
+    modal.Image.from_registry(f"{dockerhub_repository}:{image_tag}")
+    .env({
+        "PYTHONPATH": "/home/appuser/.local/lib/python3.11/site-packages",
+        "SIGNO_MODEL_REVISION": model_revision or "",
+        "HF_REPO_ID": os.environ.get("HF_REPO_ID", "Netsol-Interns/signo-signature-detection-model"),
+        "HF_MODEL_FILE": os.environ.get("HF_MODEL_FILE", "best_yolov9s.onnx"),
+        "SIGNO_MODEL_CACHE_DIR": "/app/models",
+    })
 )
 
 app = modal.App("signature-detection-pipeline")

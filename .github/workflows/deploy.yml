@@ -1,0 +1,97 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - app/**
+      - Dockerfile
+      - requirements.txt
+      - scripts/deploy_modal.py
+      - .github/workflows/deploy.yml
+  repository_dispatch:
+    types:
+      - model_promoted
+      - hf_model_updated
+
+permissions:
+  contents: read
+
+env:
+  DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
+  HF_REPO_ID: ${{ vars.HF_REPO_ID || 'Netsol-Interns/signo-signature-detection-model' }}
+  HF_MODEL_FILE: ${{ vars.HF_MODEL_FILE || 'best_yolov9s.onnx' }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve deployment inputs
+        id: inputs
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            image_tag="${GITHUB_SHA::12}"
+            model_revision="${{ vars.PRODUCTION_MODEL_REVISION }}"
+          else
+            image_tag="${{ github.event.client_payload.image_tag }}"
+            model_revision="${{ github.event.client_payload.model_revision }}"
+          fi
+
+          if [ -z "$image_tag" ]; then
+            image_tag="prod"
+          fi
+
+          if [ -z "$model_revision" ]; then
+            echo "model_revision is required. Set vars.PRODUCTION_MODEL_REVISION for Path A or pass it in repository_dispatch." >&2
+            exit 1
+          fi
+
+          echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
+          echo "model_revision=$model_revision" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push serving image
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_REPOSITORY }}:${{ steps.inputs.outputs.image_tag }}
+            ${{ env.DOCKERHUB_REPOSITORY }}:prod
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Modal
+        run: python -m pip install --upgrade modal
+
+      - name: Deploy to Modal
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          DOCKERHUB_REPOSITORY: ${{ env.DOCKERHUB_REPOSITORY }}
+          IMAGE_TAG: ${{ steps.inputs.outputs.image_tag }}
+          SIGNO_MODEL_REVISION: ${{ steps.inputs.outputs.model_revision }}
+          HF_REPO_ID: ${{ env.HF_REPO_ID }}
+          HF_MODEL_FILE: ${{ env.HF_MODEL_FILE }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: modal deploy -m scripts.deploy_modal
