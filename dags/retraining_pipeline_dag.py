@@ -74,7 +74,7 @@ dag = DAG(
     "signature_detection_retraining",
     default_args=default_args,
     description="Check for enough new inferences, retrain the finetuned model, validate, and promote.",
-    schedule="@hourly",
+    schedule="0 */6 * * *",   # Every 6 hours (00:00, 06:00, 12:00, 18:00)
     start_date=datetime(2026, 7, 12),
     catchup=False,
     tags=["retraining", "signature-detection"],

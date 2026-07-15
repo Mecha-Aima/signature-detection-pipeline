@@ -10,6 +10,7 @@ on:
       - requirements.txt
       - scripts/deploy_modal.py
       - .github/workflows/deploy.yml
+      - dags/**
   repository_dispatch:
     types:
       - model_promoted
