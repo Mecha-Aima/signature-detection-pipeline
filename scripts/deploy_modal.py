@@ -1,16 +1,20 @@
 import os
 from pathlib import Path
+
+from dotenv import load_dotenv
+load_dotenv()
+
 import modal
 
 # Resolve paths relative to this script
 project_root = Path(__file__).resolve().parents[1]
 dotenv_path = project_root / ".env"
-dockerhub_repository = os.environ.get("DOCKERHUB_REPOSITORY", "signo/signature-detection-pipeline")
-image_tag = os.environ.get("IMAGE_TAG") or os.environ.get("APP_IMAGE_TAG", "prod")
 model_revision = os.environ.get("SIGNO_MODEL_REVISION") or os.environ.get("MODEL_REVISION")
 
-# Deploy the already-built serving image. GitHub Actions owns build/push; Modal
-# only receives the selected app image tag and HF model revision.
+dockerhub_repository = os.environ["DOCKERHUB_REPOSITORY"]
+image_tag = os.environ.get("IMAGE_TAG", "prod")
+
+# Pull the pre-built serving image from Docker Hub
 image = (
     modal.Image.from_registry(f"{dockerhub_repository}:{image_tag}")
     .env({
@@ -19,10 +23,17 @@ image = (
         "HF_REPO_ID": os.environ.get("HF_REPO_ID", "Netsol-Interns/signo-signature-detection-model"),
         "HF_MODEL_FILE": os.environ.get("HF_MODEL_FILE", "best_yolov9s.onnx"),
         "SIGNO_MODEL_CACHE_DIR": "/app/models",
+        "DATA_DIR": "/data",
     })
 )
 
 app = modal.App("signature-detection-pipeline")
+
+# Shared Volume for inference data persistence. The serving app writes
+# logged inferences here; Airflow counts them and training reads them.
+# Modal's background commits persist writes automatically — no explicit
+# commit() calls needed in the serving app.
+data_volume = modal.Volume.from_name("signature-detection-data", create_if_missing=True)
 
 secrets = []
 if dotenv_path.exists():
@@ -37,6 +48,7 @@ else:
     cpu=2.0,
     memory=1536,
     scaledown_window=180,
+    volumes={"/data": data_volume},
 )
 @modal.asgi_app()
 def fastapi_app():
@@ -45,7 +57,7 @@ def fastapi_app():
     appuser_site = "/home/appuser/.local/lib/python3.11/site-packages"
     if appuser_site not in sys.path:
         sys.path.insert(0, appuser_site)
-        
+
     # Unload typing_extensions and pydantic modules to resolve conflicts with Modal's pre-loaded libs
     if "typing_extensions" in sys.modules:
         import typing_extensions
@@ -57,6 +69,6 @@ def fastapi_app():
     # Add /app to path so the application package can be imported
     if "/app" not in sys.path:
         sys.path.insert(0, "/app")
-    
+
     from app.main import app as web_app
     return web_app

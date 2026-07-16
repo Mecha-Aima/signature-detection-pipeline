@@ -112,7 +112,8 @@ def test_dag_has_expected_tasks(dag_module):
     expected_task_ids = {
         "check_inference_count", "decide_retrain", "skip_retrain",
         "sync_current_weights", "run_training", "validate_new_model",
-        "promote_model", "dispatch_deployment", "discard_model", "done",
+        "promote_model", "dispatch_deployment", "discard_model",
+        "flush_inferences", "done",
     }
     actual_task_ids = set(dag_module.dag.task_ids)
     assert actual_task_ids == expected_task_ids
@@ -133,20 +134,28 @@ def test_done_task_has_correct_trigger_rule(dag_module):
 # 2. LOGIC TESTS -- check_inference_count / decide_retrain
 # ---------------------------------------------------------------------------
 
-def test_check_inference_count_empty_directory(dag_module, tmp_path, monkeypatch):
-    monkeypatch.setattr(dag_module, "DATA_DIR", tmp_path / "no_such_dir")
+class FakeSubprocessResult:
+    def __init__(self, stdout="", stderr="", returncode=0):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+
+def test_check_inference_count_zero(dag_module, monkeypatch):
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *a, **kw: FakeSubprocessResult(stdout="INFERENCE_COUNT:0\n"),
+    )
     ti = FakeTI()
     dag_module.check_inference_count(ti=ti)
     assert ti.xcom_pull(key="inference_count") == 0
 
 
-def test_check_inference_count_counts_files(dag_module, tmp_path, monkeypatch):
-    images_dir = tmp_path / "inferences" / "images"
-    images_dir.mkdir(parents=True)
-    for i in range(5):
-        (images_dir / f"img_{i}.jpg").touch()
-
-    monkeypatch.setattr(dag_module, "DATA_DIR", tmp_path / "inferences")
+def test_check_inference_count_nonzero(dag_module, monkeypatch):
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *a, **kw: FakeSubprocessResult(stdout="INFERENCE_COUNT:5\n"),
+    )
     ti = FakeTI()
     dag_module.check_inference_count(ti=ti)
     assert ti.xcom_pull(key="inference_count") == 5

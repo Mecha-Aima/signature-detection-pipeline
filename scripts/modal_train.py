@@ -277,24 +277,64 @@ def train_on_modal(epochs: int, batch: int, lr0: float, imgsz: int, mlflow_uri: 
     }
 
 
+@app.function(image=image, volumes={VOLUME_PATH: volume}, timeout=120)
+def count_inferences() -> int:
+    """Count inference images on the Volume (written by the serving app)."""
+    volume.reload()
+    images_dir = Path(VOLUME_PATH) / "inferences" / "images"
+    if not images_dir.exists():
+        return 0
+    return len(list(images_dir.glob("*")))
+
+
+@app.function(image=image, volumes={VOLUME_PATH: volume}, timeout=120)
+def flush_inferences() -> int:
+    """Delete all inference images and labels from the Volume after training."""
+    volume.reload()
+    images_dir = Path(VOLUME_PATH) / "inferences" / "images"
+    labels_dir = Path(VOLUME_PATH) / "inferences" / "labels"
+    count = 0
+    for d in [images_dir, labels_dir]:
+        if d.exists():
+            count += len(list(d.glob("*")))
+            shutil.rmtree(d)
+            d.mkdir(parents=True, exist_ok=True)
+    volume.commit()
+    return count
+
+
 @app.local_entrypoint()
 def main(data_dir: str = "data/inferences", weights: str = "models/best_yolov9s.pt",
          epochs: int = 20, batch: int = 8, lr0: float = 0.001, imgsz: int = 960,
-         mlflow_uri: str = None, skip_mlflow: bool = True):
+         mlflow_uri: str = None, skip_mlflow: bool = True,
+         mode: str = "train", data_on_volume: bool = False):
     """
     Runs locally: uploads data + checkpoint to the Volume, calls the remote
     GPU function, then downloads the results back down.
 
-    MLflow/DagsHub logging is OFF by default right now (skip_mlflow=True)
-    while the DagsHub REST API integration is still being debugged (see
-    mlflow_rest.py). Pass --no-skip-mlflow once that's confirmed working
-    to re-enable tracking.
+    Modes:
+      train (default): upload data + weights, train, download results.
+      count:           count inferences already on the Volume (no upload).
+      flush:           delete all inferences from the Volume.
+
+    When data_on_volume=True (train mode), skip uploading inference data —
+    it's already on the Volume from the serving app. Weights are still uploaded.
     """
     if not os.environ.get("MODAL_TOKEN_ID") or not os.environ.get("MODAL_TOKEN_SECRET"):
         raise RuntimeError(
             "MODAL_TOKEN_ID / MODAL_TOKEN_SECRET not found in environment. "
             "Create a .env file with both values in the project root (see SETUP_README.md)."
         )
+
+    if mode == "count":
+        count = count_inferences.remote()
+        print(f"INFERENCE_COUNT:{count}")
+        return
+
+    if mode == "flush":
+        flushed = flush_inferences.remote()
+        print(f"FLUSHED:{flushed}")
+        return
 
     if skip_mlflow:
         print("--skip-mlflow set: bypassing all MLflow/DagsHub logging for this run.")
@@ -325,18 +365,30 @@ def main(data_dir: str = "data/inferences", weights: str = "models/best_yolov9s.
     if not local_weights.exists():
         raise FileNotFoundError(f"Checkpoint not found at {local_weights}")
 
-    print(f"Uploading {local_data} and {local_weights} to Modal Volume...")
     local_holdout = Path("data/holdout")
-    with volume.batch_upload(force=True) as batch_up:
-        batch_up.put_directory(str(local_data), "/inferences")
-        batch_up.put_file(str(local_weights), "/current_weights.pt")
-        if local_holdout.exists():
-            batch_up.put_directory(str(local_holdout), "/holdout")
-        else:
-            print(
-                f"WARNING: {local_holdout} not found -- holdout eval will be skipped. "
-                "Run scripts/build_holdout.py first."
-            )
+    if data_on_volume:
+        print("Data already on Volume — uploading weights only...")
+        with volume.batch_upload(force=True) as batch_up:
+            batch_up.put_file(str(local_weights), "/current_weights.pt")
+            if local_holdout.exists():
+                batch_up.put_directory(str(local_holdout), "/holdout")
+            else:
+                print(
+                    f"WARNING: {local_holdout} not found -- holdout eval will be skipped. "
+                    "Run scripts/build_holdout.py first."
+                )
+    else:
+        print(f"Uploading {local_data} and {local_weights} to Modal Volume...")
+        with volume.batch_upload(force=True) as batch_up:
+            batch_up.put_directory(str(local_data), "/inferences")
+            batch_up.put_file(str(local_weights), "/current_weights.pt")
+            if local_holdout.exists():
+                batch_up.put_directory(str(local_holdout), "/holdout")
+            else:
+                print(
+                    f"WARNING: {local_holdout} not found -- holdout eval will be skipped. "
+                    "Run scripts/build_holdout.py first."
+                )
 
     print("Running training on Modal GPU (this may take a while)...")
     result = train_on_modal.remote(

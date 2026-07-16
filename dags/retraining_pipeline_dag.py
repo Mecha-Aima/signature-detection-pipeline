@@ -56,7 +56,7 @@ PROJECT_ROOT = Path("/opt/airflow/project")
 DATA_DIR = PROJECT_ROOT / "data" / "inferences"
 HOLDOUT_DIR = PROJECT_ROOT / "data" / "holdout"
 CURRENT_WEIGHTS = PROJECT_ROOT / "runs" / "retrain" / "current_hf_weights.pt"
-RETRAIN_THRESHOLD = 150
+RETRAIN_THRESHOLD = 500
 WORK_DIR = PROJECT_ROOT / "runs" / "retrain"
 HF_REPO_ID = os.environ.get("HF_REPO_ID", "Netsol-Interns/signo-signature-detection-model")
 HF_MODEL_FILE = os.environ.get("HF_MODEL_FILE", "best_yolov9s.onnx")
@@ -82,10 +82,28 @@ dag = DAG(
 
 
 def check_inference_count(**kwargs):
-    images_dir = DATA_DIR / "images"
-    count = len(list(images_dir.glob("*"))) if images_dir.exists() else 0
+    """
+    Count inferences on the shared Modal Volume (written by the serving app)
+    by invoking modal_train.py in count mode.
+    """
+    cmd = [
+        "modal", "run", str(PROJECT_ROOT / "scripts" / "modal_train.py"),
+        "--mode", "count",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(PROJECT_ROOT))
+    print(result.stdout)
+    if result.returncode != 0:
+        print(result.stderr)
+        raise RuntimeError(f"Count script failed with exit code {result.returncode}")
+
+    count_line = next(
+        (line for line in result.stdout.splitlines() if line.startswith("INFERENCE_COUNT:")), None
+    )
+    if count_line is None:
+        raise RuntimeError("Count script did not emit an INFERENCE_COUNT line.")
+    count = int(count_line.removeprefix("INFERENCE_COUNT:"))
     kwargs["ti"].xcom_push(key="inference_count", value=count)
-    print(f"Logged inferences: {count} (threshold: {RETRAIN_THRESHOLD})")
+    print(f"Logged inferences on Volume: {count} (threshold: {RETRAIN_THRESHOLD})")
 
 
 def decide_retrain(**kwargs):
@@ -139,6 +157,7 @@ def run_training(**kwargs):
         "--data-dir", str(DATA_DIR),
         "--weights", str(CURRENT_WEIGHTS),
         "--no-skip-mlflow",
+        "--data-on-volume",
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(PROJECT_ROOT))
     print(result.stdout)
@@ -269,6 +288,22 @@ def discard_model(**kwargs):
     )
 
 
+def flush_inferences(**kwargs):
+    """
+    Delete all inference images and labels from the Volume after training,
+    so the next retraining cycle only sees fresh data.
+    """
+    cmd = [
+        "modal", "run", str(PROJECT_ROOT / "scripts" / "modal_train.py"),
+        "--mode", "flush",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(PROJECT_ROOT))
+    print(result.stdout)
+    if result.returncode != 0:
+        print(result.stderr)
+        raise RuntimeError(f"Flush script failed with exit code {result.returncode}")
+    print("Flushed inference data from Volume.")
+
 def dispatch_deployment(**kwargs):
     model_revision = kwargs["ti"].xcom_pull(key="model_revision", task_ids="promote_model")
     if not model_revision:
@@ -358,6 +393,13 @@ dispatch_task = PythonOperator(
     dag=dag,
 )
 
+flush_task = PythonOperator(
+    task_id="flush_inferences",
+    python_callable=flush_inferences,
+    trigger_rule="none_failed_min_one_success",
+    dag=dag,
+)
+
 done_task = EmptyOperator(
     task_id="done",
     trigger_rule="none_failed_min_one_success",
@@ -367,5 +409,5 @@ done_task = EmptyOperator(
 check_task >> decide_task
 decide_task >> skip_task >> done_task
 decide_task >> sync_weights_task >> train_task >> validate_task
-validate_task >> promote_task >> dispatch_task >> done_task
-validate_task >> discard_task >> done_task
+validate_task >> promote_task >> dispatch_task >> flush_task >> done_task
+validate_task >> discard_task >> flush_task
