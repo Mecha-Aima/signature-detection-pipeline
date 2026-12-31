@@ -61,8 +61,7 @@ def _process_page_pipeline(
     return {"page_num": page_num + 1, "boxes": detections}
 
 
-# PDF endpoint disabled to keep runtime image lean; keep implementation for future use.
-# @router.post("/inference/pdf")
+@router.post("/inference/pdf")
 async def inference_pdf(
     file: UploadFile = File(...),
     confidence_threshold: float = Query(0.5, ge=0.0, le=1.0),
