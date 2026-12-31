@@ -4,8 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Signo — Signature Detection Pipeline</title>
-    <!-- PDF preview disabled while /api/v1/inference/pdf endpoint is disabled -->
-    <!-- <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script> -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script>
     <style>
         :root {
             color-scheme: dark;
@@ -55,8 +54,8 @@
                 <p class="section-title">Upload & Controls</p>
                 <div id="dropzone" class="upload-area">
                     <div>
-                        <strong>Drop image</strong>
-                        <div style="font-size:0.9rem; color:#9fb0ff; margin-top:6px;">Supported: JPG, PNG, BMP, WEBP</div>
+                        <strong>Drop image or PDF</strong>
+                        <div style="font-size:0.9rem; color:#9fb0ff; margin-top:6px;">Supported: JPG, PNG, BMP, WEBP, PDF</div>
                     </div>
                 </div>
 
@@ -65,12 +64,10 @@
                         <label for="confidence">Confidence Threshold: <span id="confidence-value">0.50</span></label>
                         <input id="confidence" type="range" min="0" max="1" step="0.01" value="0.5" />
                     </div>
-                    <!-- PDF DPI control disabled while PDF endpoint is disabled
                     <div>
                         <label for="dpi">PDF DPI</label>
                         <input id="dpi" type="number" min="72" max="300" value="150" />
                     </div>
-                    -->
                     <div>
                         <button id="submit-button">Run Inference</button>
                     </div>
@@ -85,8 +82,7 @@
 
                 <div class="canvas-panel" id="canvas-wrap" style="flex-direction: column; justify-content: flex-start; align-items: stretch; max-height: 600px; overflow-y: auto; padding: 10px; gap: 16px;">
                     <canvas id="preview-canvas" style="width: 100%; height: auto; display: block;"></canvas>
-                    <!-- PDF pages preview disabled while PDF endpoint is disabled -->
-                    <div id="pdf-pages-container" style="display: none;"></div>
+                    <div id="pdf-pages-container" style="display: flex; flex-direction: column; align-items: center; gap: 16px; width: 100%;"></div>
                 </div>
 
                 <div style="margin-top:12px; display:grid; grid-template-columns:1fr; gap:12px;">
@@ -99,7 +95,7 @@
         </section>
 
         <footer>
-            <div class="glass box" style="display:inline-block; padding:8px 12px;">Health: <code>/api/v1/health</code> · Image: <code>/api/v1/inference/image</code></div>
+            <div class="glass box" style="display:inline-block; padding:8px 12px;">Health: <code>/api/v1/health</code> · Image: <code>/api/v1/inference/image</code> · PDF: <code>/api/v1/inference/pdf</code></div>
         </footer>
     </main>
 
@@ -116,8 +112,7 @@
         const loggedCount = document.getElementById('logged-count');
         const retrainingStatus = document.getElementById('retraining-status');
 
-        // PDF preview disabled while /api/v1/inference/pdf is disabled.
-        // pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
 
         let selectedFile = null;
         let imageObj = new Image();
@@ -238,10 +233,10 @@
             if (!file) return;
             const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
             if (isPdf) {
-                jsonOutput.textContent = 'PDF inference endpoint is currently disabled.';
-                return;
+                setPreviewPdf(file);
+            } else {
+                setPreviewImage(file);
             }
-            setPreviewImage(file);
         }
 
         function drawImageOnCanvas(img) {
@@ -301,7 +296,7 @@
 
         dropzone.addEventListener('click', ()=>{
             const input = document.createElement('input');
-            input.type='file'; input.accept='image/*';
+            input.type='file'; input.accept='image/*,.pdf';
             input.onchange = (e) => { const f=e.target.files[0]; if(f) handleFileSelect(f); };
             input.click();
         });
@@ -349,15 +344,11 @@
 
         submitButton.addEventListener('click', async ()=>{
             if(!selectedFile){ jsonOutput.textContent='Please select a file'; return; }
-            const isPdf = selectedFile.type === 'application/pdf' || selectedFile.name.toLowerCase().endsWith('.pdf');
-            if (isPdf) {
-                jsonOutput.textContent = 'PDF inference endpoint is currently disabled.';
-                return;
-            }
-
             const form = new FormData(); form.append('file', selectedFile);
             const confidence = Number(confidenceInput.value).toFixed(2);
-            const endpoint = `/api/v1/inference/image?confidence_threshold=${confidence}`;
+            const dpi = Number(dpiInput.value);
+            const isPdf = selectedFile.type === 'application/pdf' || selectedFile.name.toLowerCase().endsWith('.pdf');
+            const endpoint = isPdf ? `/api/v1/inference/pdf?confidence_threshold=${confidence}&dpi=${dpi}` : `/api/v1/inference/image?confidence_threshold=${confidence}`;
 
             jsonOutput.textContent='Analyzing...';
             try{
@@ -365,8 +356,9 @@
                 if(!res.ok){ const err = await res.json().catch(()=>({detail:'request failed'})); throw new Error(err.detail||'inference failed'); }
                 const data = await res.json();
                 jsonOutput.textContent = JSON.stringify(data, null, 2);
-                if(data.boxes && data.boxes.length>0){ drawDetections(data.boxes); }
-                else { drawDetections([]); }
+                if(!isPdf && data.boxes && data.boxes.length>0){ drawDetections(data.boxes); }
+                else if(!isPdf){ drawDetections([]); }
+                else if(isPdf && data.pages){ await drawPdfDetections(data.pages); }
             }catch(err){ jsonOutput.textContent = `Error: ${err.message}`; }
         });
     </script>

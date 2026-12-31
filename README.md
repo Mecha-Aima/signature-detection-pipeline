@@ -2,6 +2,15 @@
 
 An end-to-end, production-ready MLOps pipeline for serving a single-class YOLOv9s signature detector model (`assinatura`). Built with FastAPI, containerized with Docker, and deployed serverless on **Modal**. Retraining is automated via **Apache Airflow** on GPU cloud runners, integrated with **DagsHub (MLflow)** for tracking and **Hugging Face** for model versioning and registry.
 
+**Demo:** [watch the walkthrough](VIDEO_LINK)
+
+---
+
+## Model and Data
+
+*   **Model**: YOLOv9s trained to find one class, `assinatura` (signature), exported to ONNX and served with ONNX Runtime on CPU. The model card reports mAP@50 of 98.90% and mAP@50-95 of 82.51%.
+*   **Dataset**: derived from the `val/` split of [assinaturas-yolo-sintetico-v2](https://www.kaggle.com/datasets/josefreitasalvesneto/assinaturas-yolo-sintetico-v2) by José Freitas Alves Neto on Kaggle (Apache-2.0): synthetic document pages with signatures, in YOLO format. It is re-hosted on Hugging Face so each training run can pin a dataset version.
+
 ---
 
 ## Architecture Overview
@@ -12,7 +21,7 @@ An end-to-end, production-ready MLOps pipeline for serving a single-class YOLOv9
                       | (Serverless/Modal)|
                       +--------+----------+
                                |
-               POST /api/v1/inference/image
+        POST /api/v1/inference/image | /pdf
                                |
                         [ONNX Inference]
                          (ONNX Runtime)
@@ -61,8 +70,8 @@ An end-to-end, production-ready MLOps pipeline for serving a single-class YOLOv9
 ## Directory Structure
 
 *   `app/`: FastAPI application code.
-    *   `api/`: Route handlers and endpoint definitions (e.g., [endpoints.py](file:///Users/aimenmalik/development/Projects/signature-detection-pipeline/app/api/endpoints.py)).
-    *   `core/`: Core predictor wrappers ([model.py](file:///Users/aimenmalik/development/Projects/signature-detection-pipeline/app/core/model.py)), model downloader ([model_resolver.py](file:///Users/aimenmalik/development/Projects/signature-detection-pipeline/app/core/model_resolver.py)), and MLOps logging ([pipeline.py](file:///Users/aimenmalik/development/Projects/signature-detection-pipeline/app/core/pipeline.py)).
+    *   `api/`: Route handlers and endpoint definitions (e.g., [endpoints.py](app/api/endpoints.py)).
+    *   `core/`: Core predictor wrappers ([model.py](app/core/model.py)), model downloader ([model_resolver.py](app/core/model_resolver.py)), and MLOps logging ([pipeline.py](app/core/pipeline.py)).
 *   `dags/`: Airflow orchestration workspace.
     *   `retraining_pipeline_dag.py`: The production scheduled retraining DAG.
     *   `setup_readme.md`: Setup guide for running Airflow locally.
@@ -105,8 +114,21 @@ An end-to-end, production-ready MLOps pipeline for serving a single-class YOLOv9
     ```
 
 ### 3. PDF Inference
-> [!NOTE]
-> The PDF inference endpoint (`/api/v1/inference/pdf`) is disabled in the production serving runtime to keep the Docker image slim and avoid PyMuPDF (`fitz`) dependencies.
+*   **Method**: `POST`
+*   **Path**: `/api/v1/inference/pdf`
+*   **Headers**: `Content-Type: multipart/form-data`
+*   **Parameters**: `confidence_threshold` (float, default `0.5`), `dpi` (int, 72–300, default `150`)
+*   **Behavior**: each page is rasterized with PyMuPDF and run through the detector, up to 4 pages in parallel.
+*   **Response Contract**:
+    ```json
+    {
+      "filename": "contract.pdf",
+      "pages": [
+        {"page_num": 1, "boxes": []},
+        {"page_num": 2, "boxes": [{"xyxy": [88, 610, 260, 668], "conf": 0.91, "cls": 0, "label": "assinatura"}]}
+      ]
+    }
+    ```
 
 ---
 
@@ -132,33 +154,38 @@ An end-to-end, production-ready MLOps pipeline for serving a single-class YOLOv9
     ```bash
     pip install -r requirements.txt
     ```
-2.  Configure environment variables in a `.env` file (see [dags/setup_readme.md](file:///Users/aimenmalik/development/Projects/signature-detection-pipeline/dags/setup_readme.md) for required keys).
-3.  Run FastAPI app:
+2.  Configure environment variables in a `.env` file:
+    *   `HF_TOKEN`: read token for the model repo, needed only when `models/best_yolov9s.onnx` isn't present locally (the app then downloads it).
+    *   `MLFLOW_TRACKING_URI`, `DAGSHUB_USERNAME`, `DAGSHUB_REPO`, `DAGSHUB_TOKEN`, `MLFLOW_EXPERIMENT`: MLflow tracking on DagsHub.
+    *   Airflow's own keys are in [dags/setup_readme.md](dags/setup_readme.md).
+3.  Run FastAPI app and open http://localhost:8000 for the upload UI or http://localhost:8000/docs for the API:
     ```bash
     uvicorn app.main:app --reload
     ```
 
 ### Production Deployment to Modal
-To manually deploy the serverless serving app directly to Modal:
+Every push to `main` that touches the app, the Dockerfile or the deploy script builds the image and deploys it through GitHub Actions (`.github/workflows/deploy.yml`). To deploy by hand:
 ```bash
-modal deploy -m scripts.deploy_modal
+DOCKERHUB_REPOSITORY=<user>/<repo> modal deploy -m scripts.deploy_modal
 ```
+The deploy pulls the serving image from Docker Hub and passes the app only the variables it reads (listed in `APP_ENV` in `scripts/deploy_modal.py`), never the whole `.env`.
 
 ### Running Airflow Locally
 Airflow orchestrates the retraining pipeline locally using Docker Compose:
 ```bash
 docker compose -f docker-compose-airflow.yaml up -d
 ```
-Refer to [dags/setup_readme.md](file:///Users/aimenmalik/development/Projects/signature-detection-pipeline/dags/setup_readme.md) for full setup instructions.
+Refer to [dags/setup_readme.md](dags/setup_readme.md) for full setup instructions.
 
 ---
 
 ## Running Verification
 
 ### Local API/Code Tests
-Run test suites using:
+Run test suites using (the DAG test runs inside Airflow, see below):
 ```bash
-python -m pytest
+python -m pip install -r requirements-dev.txt
+python -m pytest --ignore=tests/test_retraining_dag.py
 ```
 
 ### Airflow Retraining DAG Tests

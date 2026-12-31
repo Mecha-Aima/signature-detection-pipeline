@@ -1,14 +1,10 @@
 import os
-from pathlib import Path
 
 from dotenv import load_dotenv
 load_dotenv()
 
 import modal
 
-# Resolve paths relative to this script
-project_root = Path(__file__).resolve().parents[1]
-dotenv_path = project_root / ".env"
 model_revision = os.environ.get("SIGNO_MODEL_REVISION") or os.environ.get("MODEL_REVISION")
 
 dockerhub_repository = os.environ["DOCKERHUB_REPOSITORY"]
@@ -35,12 +31,14 @@ app = modal.App("signature-detection-pipeline")
 # commit() calls needed in the serving app.
 data_volume = modal.Volume.from_name("signature-detection-data", create_if_missing=True)
 
-secrets = []
-if dotenv_path.exists():
-    secrets.append(modal.Secret.from_dotenv(path=project_root))
-else:
-    # Fallback to local environment variables if .env file is not present
-    secrets.append(modal.Secret.from_dict(dict(os.environ)))
+# Only what the serving app reads; load_dotenv() above has already merged .env into os.environ.
+APP_ENV = [
+    "HF_TOKEN",
+    "MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT",
+    "DAGSHUB_USERNAME", "DAGSHUB_REPO", "DAGSHUB_TOKEN",
+    "SIGNO_MAX_UPLOAD_MB", "SIGNO_DEFAULT_CONFIDENCE_THRESHOLD", "SIGNO_DEFAULT_DPI", "SIGNO_MODAL_CPU_CORES",
+]
+secrets = [modal.Secret.from_dict({k: os.environ[k] for k in APP_ENV if os.environ.get(k)})]
 
 @app.function(
     image=image,
